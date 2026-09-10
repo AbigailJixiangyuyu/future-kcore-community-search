@@ -39,9 +39,9 @@ DEFAULT_CHECKPOINT = (
 )
 DEFAULT_THRESHOLD = 0.5
 DEFAULT_PAIR_BATCH_SIZE = 65536
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 EMBEDDING_CACHE_VERSION = 1
-PROGRESSIVE_RESULT_VERSION = 1
+PROGRESSIVE_RESULT_VERSION = 2
 PROGRESSIVE_KS = (7, 6, 5, 4, 3)
 COMMUNITY_METRICS = (
     "precision",
@@ -59,7 +59,7 @@ if "ulong" not in np.__dict__:
 
 
 def historical_community_union(snapshots, q, k, t):
-    """Union q's connected k-core communities in snapshots 0 through t."""
+    """Union q's connected k-core communities in snapshots 0..t."""
     if not isinstance(t, int) or t < 0 or t >= len(snapshots):
         raise IndexError("t is outside the snapshot range")
     if k <= 0:
@@ -76,27 +76,45 @@ def historical_community_union(snapshots, q, k, t):
     return frozenset(candidate)
 
 
-def _upper_triangle_batches(node_count, batch_size):
-    left_parts = []
-    right_parts = []
-    buffered = 0
-    for left in range(node_count - 1):
-        right_start = left + 1
-        while right_start < node_count:
-            take = min(batch_size - buffered, node_count - right_start)
-            left_parts.append(np.full(take, left, dtype=np.int64))
-            right_parts.append(np.arange(
-                right_start, right_start + take, dtype=np.int64
-            ))
-            buffered += take
-            right_start += take
-            if buffered == batch_size:
-                yield np.concatenate(left_parts), np.concatenate(right_parts)
-                left_parts = []
-                right_parts = []
-                buffered = 0
-    if buffered:
-        yield np.concatenate(left_parts), np.concatenate(right_parts)
+class HistoricalEdgeIndex:
+    """Index first appearance; never expose an edge first seen after t."""
+
+    def __init__(self, snapshots):
+        self.snapshot_count = len(snapshots)
+        self.adjacency = defaultdict(dict)
+        digest = hashlib.sha256()
+        for t, snapshot in enumerate(snapshots):
+            for u, v, *_ in snapshot["edge_list"]:
+                u, v = sorted((int(u), int(v)))
+                if u != v and v not in self.adjacency[u]:
+                    self.adjacency[u][v] = t
+        for u in sorted(self.adjacency):
+            for v, first_t in sorted(self.adjacency[u].items()):
+                digest.update(np.asarray((u, v, first_t), dtype=np.int64).tobytes())
+        self.signature = digest.hexdigest()
+
+    def batches(self, original_nodes, t, batch_size=DEFAULT_PAIR_BATCH_SIZE):
+        if not 0 <= t < self.snapshot_count - 1:
+            raise IndexError("prediction requires both t and t+1 snapshots")
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        positions = {int(node): i for i, node in enumerate(original_nodes)}
+        if len(positions) != len(original_nodes):
+            raise ValueError("candidate nodes must be unique")
+        left, right = [], []
+        for u, i in positions.items():
+            for v, first_t in self.adjacency.get(u, {}).items():
+                if first_t <= t and v in positions:
+                    left.append(i)
+                    right.append(positions[v])
+                    if len(left) == batch_size:
+                        yield np.asarray(left), np.asarray(right)
+                        left, right = [], []
+        if left:
+            yield np.asarray(left), np.asarray(right)
+
+    def count(self, original_nodes, t):
+        return sum(len(left) for left, _ in self.batches(original_nodes, t))
 
 
 class _ProjectedUndirectedDecoder:
@@ -199,7 +217,8 @@ def _sample_identifier(sample):
 
 
 def _prepare_progressive_samples(samples, snapshots, start_t, end_t,
-                                 ks=PROGRESSIVE_KS):
+                                 ks=PROGRESSIVE_KS, edge_index=None):
+    edge_index = edge_index or HistoricalEdgeIndex(snapshots)
     k_order = {k: position for position, k in enumerate(ks)}
     prepared = []
     identifiers = set()
@@ -221,7 +240,8 @@ def _prepare_progressive_samples(samples, snapshots, start_t, end_t,
             "sample_id": identifier,
             "candidate": candidate,
             "candidate_size": node_count,
-            "pair_count": node_count * (node_count - 1) // 2,
+            "pair_count": edge_index.count(sorted(candidate), t),
+            "all_pair_count": node_count * (node_count - 1) // 2,
         })
     return sorted(
         prepared,
@@ -242,6 +262,9 @@ def _progressive_run_signature(predictor, samples, start_t, end_t):
     digest.update(predictor.config_hash.encode("ascii"))
     digest.update(predictor.mapping_hash.encode("ascii"))
     digest.update(np.float64(predictor.threshold).tobytes())
+    digest.update(json.dumps(predictor.candidate_metadata,
+                             sort_keys=True).encode("ascii"))
+    digest.update(predictor.edge_index.signature.encode("ascii"))
     digest.update(np.int64(start_t).tobytes())
     digest.update(np.int64(end_t).tobytes())
     for sample in samples:
@@ -346,6 +369,7 @@ class ZebraCommunityPredictor:
         self.original_to_zebra = self._load_node_mapping(node_mapping_path)
         self.time_to_zebra = self._load_snapshot_mapping(snapshot_mapping_path)
         self._validate_mappings()
+        self.edge_index = HistoricalEdgeIndex(snapshots)
         self.cache_dir = Path(cache_dir) if cache_dir else None
         if self.cache_dir:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -420,14 +444,24 @@ class ZebraCommunityPredictor:
             raise ValueError("Zebra test boundary precedes all snapshots")
         return max(eligible)
 
+    @property
+    def candidate_metadata(self):
+        return {
+            "candidate_history": "all_snapshots_through_t",
+            "edge_candidates": "historical_edges_only",
+        }
+
     def candidate(self, q, k, t):
-        return historical_community_union(self.snapshots, q, k, t)
+        return historical_community_union(
+            self.snapshots, q, k, t
+        )
 
     def _cache_path(self, original_nodes, t):
         if self.cache_dir is None:
             return None
         digest = hashlib.sha256()
         digest.update(np.int64(CACHE_VERSION).tobytes())
+        digest.update(self.edge_index.signature.encode("ascii"))
         digest.update(self.checkpoint_hash.encode("ascii"))
         digest.update(self.config_hash.encode("ascii"))
         digest.update(self.mapping_hash.encode("ascii"))
@@ -470,7 +504,7 @@ class ZebraCommunityPredictor:
             np.float32, copy=False
         )
 
-    def predict_graph_from_embeddings(self, original_nodes, embeddings,
+    def predict_graph_from_embeddings(self, original_nodes, embeddings, t,
                                       progress_callback=None):
         original_nodes = np.asarray(original_nodes, dtype=np.int64)
         embeddings = torch.as_tensor(
@@ -479,22 +513,26 @@ class ZebraCommunityPredictor:
         if embeddings.ndim != 2 or embeddings.shape[0] != len(original_nodes):
             raise ValueError("cached embeddings do not match candidate nodes")
         return self._decode_graph(
-            original_nodes, embeddings, progress_callback=progress_callback
+            original_nodes, embeddings, t, progress_callback=progress_callback
         )
 
-    def _decode_graph(self, original_nodes, embeddings,
+    def _decode_graph(self, original_nodes, embeddings, t,
                       progress_callback=None):
-        if len(original_nodes) == 0:
-            adjacency = sparse.csr_matrix((0, 0), dtype=np.bool_)
+        total_pairs = self.edge_index.count(original_nodes, t)
+        if total_pairs == 0:
+            if progress_callback is not None:
+                progress_callback(0, 0)
+            adjacency = sparse.csr_matrix(
+                (len(original_nodes), len(original_nodes)), dtype=np.bool_
+            )
             return PredictedGraph(original_nodes, adjacency)
 
-        total_pairs = len(original_nodes) * (len(original_nodes) - 1) // 2
         projected_decoder = _build_projected_decoder(self.zebra, embeddings)
         edge_left = []
         edge_right = []
         completed_pairs = 0
-        for left, right in _upper_triangle_batches(
-            len(original_nodes), self.pair_batch_size
+        for left, right in self.edge_index.batches(
+            original_nodes, t, self.pair_batch_size
         ):
             left_index = torch.from_numpy(left).long().to(self.zebra.device)
             right_index = torch.from_numpy(right).long().to(self.zebra.device)
@@ -540,7 +578,7 @@ class ZebraCommunityPredictor:
         return PredictedGraph(original_nodes, adjacency)
 
     def predict_graph(self, original_nodes, t):
-        """Predict all unordered edges over nodes using history through t."""
+        """Score only historical edges over candidate nodes, through t."""
         if t < 0 or t >= len(self.snapshots) - 1:
             raise IndexError("prediction requires both t and t+1 snapshots")
         original_nodes = np.asarray(sorted(set(original_nodes)), dtype=np.int64)
@@ -558,7 +596,7 @@ class ZebraCommunityPredictor:
         embeddings = self.zebra.encode_nodes(
             zebra_nodes, self.time_to_zebra[t + 1]
         )
-        graph = self._decode_graph(original_nodes, embeddings)
+        graph = self._decode_graph(original_nodes, embeddings, t)
         if cache_path is not None:
             temporary_path = cache_path.with_suffix(".tmp.npz")
             sparse.save_npz(
@@ -611,6 +649,7 @@ def _query(args):
         "k": args.k,
         "t": args.t,
         "candidate_size": len(candidate),
+        **predictor.candidate_metadata,
         "predicted_edge_count": graph.edge_count,
         "community_size": len(community),
         "community": sorted(community),
@@ -731,6 +770,7 @@ def _build_progress_payload(dataset_name, predictor, samples, records,
         "run_signature": run_signature,
         "checkpoint": str(Path(predictor.zebra.checkpoint_path).resolve()),
         "threshold": predictor.threshold,
+        **predictor.candidate_metadata,
         "pair_batch_size": predictor.pair_batch_size,
         "sample_scope": {
             "start_t": start_t,
@@ -927,7 +967,8 @@ def _progressive_evaluate(args):
         cache_dir=Path(args.slices_dir) / "sample_cache",
     )
     samples = _prepare_progressive_samples(
-        raw_samples, predictor.snapshots, args.start_t, end_t
+        raw_samples, predictor.snapshots, args.start_t, end_t,
+        edge_index=predictor.edge_index,
     )
     if not samples:
         raise ValueError("no non-empty community samples in the selected range")
@@ -1027,7 +1068,8 @@ def _progressive_evaluate(args):
             embedding_dir, sample
         )
         graph = predictor.predict_graph_from_embeddings(
-            candidate_nodes, embeddings, progress_callback=pair_status
+            candidate_nodes, embeddings, int(sample["t"]),
+            progress_callback=pair_status
         )
         prediction = graph.community(
             candidate_nodes, int(sample["query"]), int(sample["k"])
@@ -1150,7 +1192,17 @@ def _evaluate(args):
         "dataset": dataset_name,
         "start_t": start_t,
         "threshold": predictor.threshold,
+        **predictor.candidate_metadata,
         "samples": len(samples),
+        "candidate_size_mean": float(np.mean([
+            len(sample["candidate"]) for sample in samples
+        ])) if samples else 0.0,
+        "candidate_size_max": max(
+            (len(sample["candidate"]) for sample in samples), default=0
+        ),
+        "query_set_sha256": hashlib.sha256(json.dumps(sorted(
+            (int(s["query"]), int(s["k"]), int(s["t"])) for s in samples
+        )).encode("ascii")).hexdigest(),
         "per_k": per_k,
         "macro": macro,
         "wall_s": time.time() - wall_start,
