@@ -5,15 +5,11 @@ import torch.nn.functional as F
 from torch.nn import MultiheadAttention
 
 from .modules import TimeEncoder
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from utils.utils import NeighborSampler
 
 
 class DyGFormer(nn.Module):
 
-    def __init__(self, node_raw_features: np.ndarray, edge_raw_features: np.ndarray, neighbor_sampler: "NeighborSampler",
+    def __init__(self, node_raw_features: np.ndarray, edge_raw_features: np.ndarray, neighbor_sampler,
                  time_feat_dim: int, channel_embedding_dim: int, patch_size: int = 1, num_layers: int = 2, num_heads: int = 2,
                  dropout: float = 0.1, max_input_sequence_length: int = 512, device: str = 'cpu'):
         """
@@ -308,7 +304,7 @@ class DyGFormer(nn.Module):
 
         return patches_nodes_neighbor_node_raw_features, patches_nodes_edge_raw_features, patches_nodes_neighbor_time_features, patches_nodes_neighbor_co_occurrence_features
 
-    def set_neighbor_sampler(self, neighbor_sampler: "NeighborSampler"):
+    def set_neighbor_sampler(self, neighbor_sampler):
         """
         set neighbor sampler to neighbor_sampler and reset the random state (for reproducing the results for uniform and time_interval_aware sampling)
         :param neighbor_sampler: NeighborSampler, neighbor sampler

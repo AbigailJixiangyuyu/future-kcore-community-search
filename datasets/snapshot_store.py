@@ -75,25 +75,6 @@ def _write_edges(path, edges, cores):
     _assert_equal(edges, _read_edges(path, cores))
 
 
-def _file_digest(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as src:
-        for block in iter(lambda: src.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.digest()
-
-
-def _link_partition(path, destination):
-    if not path.is_file() or path.is_symlink():
-        raise ValueError("Unexpected file in snapshot generation")
-    try:
-        os.link(path, destination)
-    except OSError:
-        shutil.copy2(path, destination)
-        if _file_digest(path) != _file_digest(destination):
-            raise ValueError("Snapshot partition copy verification failed")
-
-
 def _community_subset(components):
     from datasets.dataset_builder import TARGET_KS
     return {k: value for k, value in components.items() if k in TARGET_KS}
@@ -160,13 +141,8 @@ def _group(key):
     return "other"
 
 
-def source_identity(path):
-    stat = Path(path).stat()
-    return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
-
-
 def write_snapshot_store(directory, snapshots, total_nodes, kmax, hmax,
-                         source=None, legacy_source=None, expected_count=None):
+                         source=None, expected_count=None):
     """Publish an independent generation atomically; never overwrite old data."""
     from datasets.dataset_builder import TARGET_KS
     from methods.h_index_representation import has_structure_distributions
@@ -217,7 +193,7 @@ def write_snapshot_store(directory, snapshots, total_nodes, kmax, hmax,
             _assert_equal(sorted(edge_nodes), pickle.load(src))
         metadata = dict(version=VERSION, generation=generation.name, keys=keys,
                         total_nodes=total_nodes, kmax=kmax, hmax=hmax, source=source,
-                        legacy_source=legacy_source, community_ks=list(TARGET_KS),
+                        community_ks=list(TARGET_KS),
                         h_index_storage=H_INDEX_STORAGE, structure_dtype=STRUCTURE_DTYPE)
         _atomic_json(directory / "index.json", metadata)
     except BaseException:
@@ -261,7 +237,7 @@ class SnapshotStore(Sequence):
     def __init__(self, directory, core_lookback=5):
         directory = Path(directory)
         self.metadata = json.loads((directory / "index.json").read_text())
-        if self.metadata["version"] not in (2, VERSION):
+        if self.metadata["version"] != VERSION:
             raise ValueError("Unsupported snapshot store version")
         self.directory = directory / self.metadata["generation"]
         self.keys = self.metadata["keys"]
@@ -306,7 +282,7 @@ class SnapshotStore(Sequence):
             # Evict before reading to avoid an unnecessary double-snapshot peak.
             while len(cache) >= self._limits[name]:
                 cache.popitem(last=False)
-            if name == "edges" and self.metadata["version"] == VERSION:
+            if name == "edges":
                 cores = self._load(time, "core")["core_dict"]
                 cache[time] = {"edge_list": _read_edges(
                     self.directory / "{}-edges.npz".format(time), cores
@@ -354,115 +330,8 @@ class SnapshotStore(Sequence):
         return {name: list(cache) for name, cache in self._cache.items()}
 
 
-def _upgrade_edge_storage(directory):
-    """Rewrite only edges; unchanged partitions are hard-linked then retired."""
-    old = SnapshotStore(directory)
-    generation = Path(tempfile.mkdtemp(prefix="generation-", dir=str(directory)))
-    try:
-        for time in range(len(old)):
-            _write_edges(generation / "{}-edges.npz".format(time),
-                         old[time]["edge_list"], old[time]["core_dict"])
-        for path in old.directory.iterdir():
-            if path.name.endswith("-edges.pkl"):
-                continue
-            _link_partition(path, generation / path.name)
-        metadata = dict(old.metadata, version=VERSION, generation=generation.name)
-        _atomic_json(Path(directory) / "index.json", metadata)
-    except BaseException:
-        shutil.rmtree(generation)
-        raise
-
-
-def _restrict_community_storage(directory):
-    """Drop unused K entries; preserve every other cached value verbatim."""
-    from datasets.dataset_builder import TARGET_KS
-    old = SnapshotStore(directory)
-    generation = Path(tempfile.mkdtemp(prefix="generation-", dir=str(directory)))
-    try:
-        for path in old.directory.iterdir():
-            destination = generation / path.name
-            if path.name.endswith("-other.pkl"):
-                with path.open("rb") as src:
-                    values = pickle.load(src)
-                if "k_core_comps" in values:
-                    values["k_core_comps"] = _community_subset(values["k_core_comps"])
-                with destination.open("wb") as out:
-                    pickle.dump(values, out, protocol=pickle.HIGHEST_PROTOCOL)
-                    out.flush()
-                    os.fsync(out.fileno())
-                with destination.open("rb") as src:
-                    _assert_equal(values, pickle.load(src))
-            else:
-                _link_partition(path, destination)
-        metadata = dict(old.metadata, generation=generation.name,
-                        community_ks=list(TARGET_KS))
-        _atomic_json(Path(directory) / "index.json", metadata)
-    except BaseException:
-        shutil.rmtree(generation)
-        raise
-
-
-def _prune_h_index_storage(directory):
-    """Remove intermediates only when a complete matching distribution exists."""
-    from methods.h_index_representation import has_structure_distributions
-    old = SnapshotStore(directory)
-    generation = Path(tempfile.mkdtemp(prefix="generation-", dir=str(directory)))
-    keys = [list(items) for items in old.keys]
-    removed_times = set()
-    try:
-        for time, snapshot in enumerate(old):
-            if ("h_index_dicts" in snapshot
-                    and has_structure_distributions(snapshot, old.metadata["hmax"])):
-                removed_times.add(time)
-                keys[time].remove("h_index_dicts")
-                path = old.directory / "{}-other.pkl".format(time)
-                with path.open("rb") as src:
-                    values = pickle.load(src)
-                values.pop("h_index_dicts")
-                destination = generation / path.name
-                with destination.open("wb") as out:
-                    pickle.dump(values, out, protocol=pickle.HIGHEST_PROTOCOL)
-                    out.flush()
-                    os.fsync(out.fileno())
-                with destination.open("rb") as src:
-                    _assert_equal(values, pickle.load(src))
-        rewritten = {"{}-other.pkl".format(t) for t in removed_times}
-        for path in old.directory.iterdir():
-            if path.name not in rewritten:
-                _link_partition(path, generation / path.name)
-        metadata = dict(old.metadata, generation=generation.name, keys=keys,
-                        h_index_storage=H_INDEX_STORAGE)
-        _atomic_json(Path(directory) / "index.json", metadata)
-    except BaseException:
-        shutil.rmtree(generation)
-        raise
-
-
-def _convert_structure_storage(directory):
-    """Apply exactly the former model-input cast; leave all other data intact."""
-    old = SnapshotStore(directory)
-    generation = Path(tempfile.mkdtemp(prefix="generation-", dir=str(directory)))
-    try:
-        for path in old.directory.iterdir():
-            destination = generation / path.name
-            if path.name.endswith("-structure.pkl"):
-                values = _read_structure_partition(path)
-                values["structure_distributions"] = _float32_structure(
-                    values["structure_distributions"]
-                )
-                _write_structure_partition(destination, values)
-            else:
-                _link_partition(path, destination)
-        metadata = dict(old.metadata, generation=generation.name,
-                        structure_dtype=STRUCTURE_DTYPE)
-        _atomic_json(Path(directory) / "index.json", metadata)
-    except BaseException:
-        shutil.rmtree(generation)
-        raise
-
-
-def open_snapshot_store(slices_dir, precompute_structures=True):
-    """Shared cache entry point; retire legacy data only after verified publication."""
+def open_snapshot_store(slices_dir):
+    """Open a compatible partitioned cache or build it from indexed windows."""
     from datasets.dataset_builder import (
         _build_snapshot_inputs, load_time_slice_manifest, MAX_H_INDEX_ORDER,
         STRUCTURE_DISTRIBUTION_VERSION, TARGET_KS,
@@ -479,46 +348,27 @@ def open_snapshot_store(slices_dir, precompute_structures=True):
                   structure_distribution_version=STRUCTURE_DISTRIBUTION_VERSION)
     cache = slices_dir / "snapshot_cache"
     cache.mkdir(parents=True, exist_ok=True)
-    legacy = cache / "snapshots.pkl"
     directory = cache / "partitioned"
     index = directory / "index.json"
     with (cache / ".snapshot.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        metadata = json.loads(index.read_text()) if index.exists() else {}
-        if metadata and metadata.get("version") not in (1, 2, VERSION):
-            raise ValueError("Unsupported snapshot store version")
-        if metadata.get("community_ks") not in (None, list(TARGET_KS)):
-            raise ValueError("Unsupported cached community K range; rebuild explicitly")
-        valid = (metadata.get("version") in (2, VERSION)
-                 and metadata.get("source") == source)
-        if metadata.get("version") in (2, VERSION) and not valid:
-            raise ValueError("Snapshot cache inputs changed; rebuild the cache explicitly")
-        legacy_signature = source_identity(legacy) if legacy.exists() else None
-        if valid and legacy_signature is not None and (
-                metadata.get("legacy_source") != legacy_signature):
-            raise ValueError("Unexpected legacy cache beside published snapshot store")
-        incomplete = valid and any(
-            "structure_distributions" not in keys for keys in metadata["keys"]
-        )
-        if not valid or (precompute_structures and incomplete):
+        if index.exists():
+            metadata = json.loads(index.read_text())
+            if (metadata.get("version") != VERSION or metadata.get("source") != source
+                    or metadata.get("community_ks") != list(TARGET_KS)
+                    or metadata.get("h_index_storage") != H_INDEX_STORAGE
+                    or metadata.get("structure_dtype") != STRUCTURE_DTYPE
+                    or any("structure_distributions" not in keys for keys in metadata["keys"])):
+                raise ValueError("Incompatible snapshot cache; rebuild the cache explicitly")
+        else:
             # Do not keep a second complete dataset in memory for fresh builds.
             with tempfile.TemporaryDirectory(prefix="build-", dir=str(cache)) as stage:
                 snapshots, total_nodes, kmax, hmax = _build_snapshot_inputs(
-                    slices_dir, manifest, Path(stage), precompute_structures,
-                    existing=SnapshotStore(directory) if valid else None,
+                    slices_dir, manifest, Path(stage),
                 )
                 write_snapshot_store(directory, snapshots, total_nodes, kmax, hmax,
-                                     source=source, legacy_source=legacy_signature,
+                                     source=source,
                                      expected_count=len(manifest["slices"]))
-        elif metadata.get("version") == 2:
-            _upgrade_edge_storage(directory)
-        published = json.loads(index.read_text())
-        if published.get("community_ks") != list(TARGET_KS):
-            _restrict_community_storage(directory)
-        if published.get("h_index_storage") != H_INDEX_STORAGE:
-            _prune_h_index_storage(directory)
-        if published.get("structure_dtype") != STRUCTURE_DTYPE:
-            _convert_structure_storage(directory)
         store = SnapshotStore(directory)
         feature_metadata = dict(
             snapshot_count=len(store), total_nodes=store.metadata["total_nodes"],
@@ -532,29 +382,9 @@ def open_snapshot_store(slices_dir, precompute_structures=True):
         if (not metadata_path.exists()
                 or json.loads(metadata_path.read_text()) != feature_metadata):
             _atomic_json(metadata_path, feature_metadata)
-        if legacy.exists():
-            if source_identity(legacy) != legacy_signature:
-                raise ValueError("Legacy snapshot cache changed during migration")
-            legacy.unlink()
         # Only cache-owned old generations; never follow symlink directories.
         for old in directory.glob("generation-*"):
             if old != store.directory and old.is_dir() and not old.is_symlink():
                 shutil.rmtree(old)
         return (store, store.metadata["total_nodes"], store.metadata["kmax"],
                 store.metadata["hmax"])
-
-
-if __name__ == "__main__":
-    import argparse
-    parser = argparse.ArgumentParser(
-        description="Migrate existing snapshot caches without adding distribution tables."
-    )
-    parser.add_argument("slices_dirs", nargs="+")
-    args = parser.parse_args()
-    for path in args.slices_dirs:
-        cache = Path(path) / "snapshot_cache"
-        if not ((cache / "snapshots.pkl").exists()
-                or (cache / "partitioned" / "index.json").exists()):
-            parser.error("No existing snapshot cache: {}".format(path))
-        store, *_ = open_snapshot_store(path, precompute_structures=False)
-        print("Migrated {}: {} snapshots".format(path, len(store)), flush=True)

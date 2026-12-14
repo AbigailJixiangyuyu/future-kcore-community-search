@@ -7,7 +7,7 @@ import hashlib
 import numpy as np
 import torch
 
-from datasets.baseline_split import training_boundaries
+from datasets.baseline_split import CURRENT_SPLIT, training_boundaries
 
 
 def canonical_edges(snapshot):
@@ -151,8 +151,9 @@ def load_predictor(method, snapshots, checkpoint, device, dataset=None):
     config = state.get("config", {})
     link = SnapshotLinks(method, snapshots, device, dataset=state.get("dataset"),
                          train_nodes=config.get("train_nodes"))
-    _, fit_end = training_boundaries(len(snapshots), state["split_rule"])
-    if (state["revision"] != link.adapter.revision or state["fit_end_t"] != fit_end
+    train_end, fit_end = training_boundaries(len(snapshots))
+    if (state["split_rule"] != CURRENT_SPLIT or state["train_end_t"] != train_end
+            or state["revision"] != link.adapter.revision or state["fit_end_t"] != fit_end
             or state["layers"] != link.adapter.layers or state["neighbors"] != link.adapter.neighbors
             or config != getattr(link.adapter, "config", {})
             or state["snapshot_count"] != len(snapshots)):

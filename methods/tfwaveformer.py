@@ -7,6 +7,7 @@ import types
 
 import numpy as np
 
+from datasets.baseline_split import CURRENT_SPLIT, training_boundaries
 from datasets.dataset_builder import build_snapshots
 
 
@@ -52,6 +53,12 @@ def load_snapshot_edges(slices_dir):
 
 def load_predictor(slices_dir, checkpoint, device="cpu", tfwaveformer_root=DEFAULT_ROOT):
     runtime = load_runtime(tfwaveformer_root)
-    return runtime.TFWaveFormerSnapshotPredictor(
+    predictor = runtime.TFWaveFormerSnapshotPredictor(
         load_snapshot_edges(slices_dir), checkpoint=checkpoint, device=device,
     )
+    train_end, fit_end = training_boundaries(len(predictor.snapshots))
+    metadata = predictor.training_metadata
+    if (not metadata or metadata.get("split_rule") != CURRENT_SPLIT
+            or metadata.get("train_end_t") != train_end or predictor.fit_end_t != fit_end):
+        raise ValueError("TFWaveFormer requires the current 70/15/15 training split")
+    return predictor

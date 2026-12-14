@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Ours followed by all five baselines on one dataset and GPU."""
+"""Run Ours followed by all six baselines on one dataset and GPU."""
 
 import argparse
 from datetime import datetime, timezone
@@ -63,8 +63,7 @@ def run(run_dir):
                     directory = launch_ours_training.launch([state["dataset"]], start=False)
                 else:
                     directory = baseline_training_batch.launch(
-                        [state["dataset"]], start=False,
-                        split_rule=baseline_training_batch.CURRENT_SPLIT)
+                        [state["dataset"]], start=False)
                 info["directory"] = str(directory)
                 _save(run_dir, state)
                 if stage == "ours":

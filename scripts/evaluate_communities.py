@@ -20,18 +20,20 @@ if str(ROOT) not in sys.path:
 
 # Reuse the prepared dataset locations, not inferred or rebuilt time windows.
 from scripts.baseline_training_batch import DATASETS, FORMAL_DATASETS
-from methods.baseline_names import AVAILABLE, FORMAL
+from datasets.baseline_split import CURRENT_SPLIT
+from methods.baseline_names import FORMAL
 from scripts.evaluation_timeout import (
     EVALUATION_TIMEOUT_SECONDS, EvaluationInterrupted, EvaluationTimedOut, evaluation_deadline,
 )
 from scripts.training_metrics import training_time_metrics
 
 METHODS = ("ours",) + FORMAL
-ALL_METHODS = ("ours",) + AVAILABLE
 METRICS_PROTOCOL = "community_eval_v2_separate_snapshot_updates"
 
 
 def resolve_spec(dataset, method, *, root=ROOT, checkpoint=None):
+    if method not in METHODS:
+        raise ValueError("unknown method: " + method)
     source, configuration = DATASETS[dataset]
     slices = root / "data" / source / "time_slices" / configuration
     spec = {"dataset": dataset, "method": method, "slices_dir": str(slices.resolve()),
@@ -44,13 +46,14 @@ def resolve_spec(dataset, method, *, root=ROOT, checkpoint=None):
             candidates[path] = {**spec, "checkpoint": str(path), **fields}
 
     if method == "ours":
-        for pattern in ("ours_*", "float32_training_*"):
-            for run in (root / "results").glob(pattern):
-                add(run / (dataset + ".pt"))
+        for run in (root / "results").glob("ours_70_15_15_*"):
+            add(run / (dataset + ".pt"))
         add(slices / "model_cache" / "hybrid_coreness.pt")
     else:
-        for job_path in sorted((root / "results").glob("baseline_*/jobs/*.json")):
+        for job_path in sorted((root / "results").glob(f"baseline_*/jobs/{method}__{dataset}.json")):
             job = json.loads(job_path.read_text())
+            if job.get("split_rule") != CURRENT_SPLIT:
+                continue
             if job.get("smoke") and checkpoint is None:
                 continue
             if job.get("dataset") != dataset or job.get("method") != method:
@@ -58,21 +61,12 @@ def resolve_spec(dataset, method, *, root=ROOT, checkpoint=None):
             if Path(job["slices_dir"]).resolve() != slices.resolve():
                 continue
             fields = {"model_source": str(job_path.resolve())}
-            if method in ("eagle", "eagle_hybrid"):
+            if method == "eagle_hybrid":
                 if not job.get("artifact"):
                     continue
                 fields["config"] = str(Path(job["artifact"]) / "inference_config.json")
                 if job.get("checkpoint"):
                     add(job["checkpoint"], **fields)
-            elif method == "zebra":
-                name = job.get("zebra_dataset")
-                if not name:
-                    continue
-                fields["zebra_dataset"] = name
-                if job.get("checkpoint"):
-                    add(job["checkpoint"], **fields)
-                for path in (root / "third_party/Zebra/saved_checkpoints").glob(name + "-*.pth"):
-                    add(path, **fields)
             else:
                 if job.get("checkpoint"):
                     add(job["checkpoint"], **fields)
@@ -107,7 +101,7 @@ def _resolve_args_spec(args):
         torch.set_num_threads(args.threads)
         device = args.device if args.device != "auto" else ("cuda:0" if torch.cuda.is_available() else "cpu")
         calibrate(spec, device)
-    automatic = args.threshold is None and args.thresholds is None
+    automatic = args.threshold is None
     if automatic or args.method == "eagle_hybrid":
         record = read_calibration(spec)
         if automatic:
@@ -123,7 +117,7 @@ def _resolve_args_spec(args):
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", choices=tuple(DATASETS))
-    parser.add_argument("method", type=str.lower, choices=ALL_METHODS)
+    parser.add_argument("method", type=str.lower, choices=METHODS)
     parser.add_argument("--device", default="auto", help="auto selects cuda:0 when available")
     parser.add_argument("--output-dir", type=Path, help="new/empty result directory")
     parser.add_argument("--checkpoint", type=Path,
@@ -135,8 +129,6 @@ def build_parser():
     cutoffs.add_argument("--threshold", type=float, help="explicit diagnostic cutoff instead of calibration")
     cutoffs.add_argument("--calibrate", action="store_true",
                          help="fit validation threshold before evaluating frozen test scores")
-    cutoffs.add_argument("--thresholds", nargs="+", type=float,
-                         help="with --full-graph-edge-f1, evaluate all cutoffs from one set of scores")
     parser.add_argument("--batch-size", type=int, help="override the method's inference batch size")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
@@ -338,11 +330,6 @@ def main(argv=None):
         return math.isfinite(value) and value >= 0 and (args.method == "eagle_hybrid" or value <= 1)
     if args.threshold is not None and not valid(args.threshold):
         parser.error("invalid threshold for this model")
-    if args.thresholds is not None:
-        if not args.full_graph_edge_f1:
-            parser.error("thresholds requires --full-graph-edge-f1")
-        if len(set(args.thresholds)) != len(args.thresholds) or not all(map(valid, args.thresholds)):
-            parser.error("thresholds must be unique and valid for this model")
     if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:
         parser.error("timeout-seconds must be positive and finite")
     if args.full_graph_edge_f1 and args.method == "ours":
@@ -361,12 +348,6 @@ def main(argv=None):
             reference = jobs[(args.dataset, args.method)]
         except (OSError, ValueError, KeyError) as error:
             parser.error(str(error))
-    if (args.method == "swift" and not args.describe
-            and (reference is None or reference["status"] == "queued")
-            and os.environ.get("CORENESS_SWIFT_EVAL") != "1"):
-        env = dict(os.environ, CORENESS_SWIFT_EVAL="1")
-        command = ["bash", str(ROOT / "third_party/SWIFT/run_local.sh"), str(Path(__file__).resolve())]
-        os.execvpe("bash", command + (list(argv) if argv is not None else sys.argv[1:]), env)
     threads = reference.get("threads", args.threads) if reference else args.threads
     for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMBA_NUM_THREADS"):
         os.environ[name] = str(threads)
@@ -391,8 +372,7 @@ def main(argv=None):
         except (OSError, ValueError) as error:
             parser.error(str(error))
         if args.describe:
-            report = full_graph_edge_f1.empty_summary(spec, pairs_per_class=args.pairs_per_class,
-                                                      thresholds=args.thresholds)
+            report = full_graph_edge_f1.empty_summary(spec, pairs_per_class=args.pairs_per_class)
             try:
                 report.update(full_graph_edge_f1.snapshot_window(
                     spec, start_t=args.start_t, max_samples=args.max_samples,
@@ -400,8 +380,7 @@ def main(argv=None):
             except (OSError, ValueError, KeyError) as error:
                 parser.error(str(error))
             report["status"] = "ready" if spec["checkpoint"] else "missing_model"
-            if args.thresholds is None:
-                report["threshold"] = args.threshold
+            report["threshold"] = args.threshold
             print(json.dumps(report, indent=2))
             return 0
         return full_graph_edge_f1.run(spec, args, _output_directory(args), write_json=_write_json)

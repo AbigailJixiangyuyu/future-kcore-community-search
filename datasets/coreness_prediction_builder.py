@@ -6,15 +6,10 @@ from pathlib import Path
 
 import numpy as np
 
-from datasets.baseline_eval import evaluation_start_t
 from datasets.baseline_split import training_boundaries
 from methods.t_ppr import TemporalPPR
-from methods.h_index_representation import (
-    DEFAULT_STRUCTURE_ORDER,
-    structure_distribution_table,
-    validated_structure_distributions,
-)
-from methods.tcs_representation import TCSStreamingIndex, tcs_representation
+from methods.h_index_representation import structure_distribution_table
+from methods.tcs_representation import TCSStreamingIndex
 
 
 DEFAULT_CORE_HISTORY = 5
@@ -28,92 +23,6 @@ class CorenessSample:
     node: int
     time: int
     label: int
-
-
-class TimeSliceStructureFeatureTable:
-    """Deduplicate temporal-node structures within one query time slice."""
-
-    def __init__(self, temporal_ppr, order, hmax):
-        self.temporal_ppr = temporal_ppr
-        self.order = int(order)
-        self.hmax = int(hmax)
-        self.width = self.order * (self.hmax + 1)
-        self._indices = {}
-        self._keys = [None]
-        self._values = None
-
-    def index(self, node, time):
-        if self._values is not None:
-            raise RuntimeError("a materialized structure table is immutable")
-        key = (int(node), int(time))
-        structure_index = self._indices.get(key)
-        if structure_index is not None:
-            return structure_index
-        structure_index = len(self._keys)
-        if structure_index > np.iinfo(np.int32).max:
-            raise OverflowError(
-                "the inference structure table exceeds int32 indexing"
-            )
-        self._indices[key] = structure_index
-        self._keys.append(key)
-        return structure_index
-
-    def index_many(self, nodes, times, mask):
-        """Map temporal-node slots in bulk, preserving first-appearance order."""
-        if self._values is not None:
-            raise RuntimeError("a materialized structure table is immutable")
-        nodes = np.asarray(nodes, dtype=np.int64)
-        times = np.asarray(times, dtype=np.int64)
-        mask = np.asarray(mask, dtype=np.bool_)
-        if nodes.shape != times.shape or nodes.shape != mask.shape:
-            raise ValueError("nodes, times and mask must have identical shapes")
-        result = np.zeros(nodes.shape, dtype=np.int32)
-        if not np.any(mask):
-            return result
-        # Separate int64 fields avoid overflow/collisions from packed node IDs.
-        keys = np.empty(int(mask.sum()), dtype=[("node", np.int64), ("time", np.int64)])
-        keys["node"] = nodes[mask]
-        keys["time"] = times[mask]
-        unique, first, inverse = np.unique(
-            keys, return_index=True, return_inverse=True
-        )
-        indices = np.empty(len(unique), dtype=np.int32)
-        for position in np.argsort(first):
-            key = unique[position]
-            indices[position] = self.index(key["node"], key["time"])
-        result[mask] = indices[inverse]
-        return result
-
-    def materialize(self):
-        if self._values is not None:
-            return self
-        self._values = np.empty(
-            (len(self._keys), self.width), dtype=np.float32
-        )
-        self._values[0] = 0.0
-        for structure_index, key in enumerate(self._keys[1:], start=1):
-            self._values[structure_index] = (
-                self.temporal_ppr.structure_feature(
-                    key[0],
-                    key[1],
-                    order=self.order,
-                    cmax=self.hmax,
-                ).astype(np.float32, copy=False)
-            )
-        return self
-
-    @property
-    def values(self):
-        self.materialize()
-        return self._values
-
-    def clear(self):
-        self._indices.clear()
-        self._keys.clear()
-        self._values = np.empty((0, self.width), dtype=np.float32)
-
-    def __len__(self):
-        return len(self._keys)
 
 
 class CurrentSnapshotStructureFeatureTable:
@@ -133,13 +42,7 @@ class CurrentSnapshotStructureFeatureTable:
 def _current_structure_table(temporal_ppr, order, hmax, t, influences):
     """Map selected neighbor IDs to G_t, never to their T-PPR event times."""
     snapshot = temporal_ppr.snapshots[t]
-    if order == DEFAULT_STRUCTURE_ORDER:
-        validated = validated_structure_distributions(snapshot, hmax)
-        if validated is None:
-            return None
-        cached, node_ids = validated
-    else:
-        cached, node_ids = structure_distribution_table(snapshot, hmax, order)
+    cached, node_ids = structure_distribution_table(snapshot, hmax, order)
     known = np.asarray(node_ids, dtype=np.int64)
     if len(known) + 1 > np.iinfo(np.int32).max:
         raise OverflowError("current structure table exceeds int32 indexing")
@@ -202,13 +105,8 @@ def prediction_time_splits(snapshot_count, train_ratio=0.7, val_ratio=0.15):
     if train_ratio + val_ratio >= 1.0:
         raise ValueError("train_ratio + val_ratio must be less than 1")
 
-    if train_ratio == 0.55 and val_ratio == 0.15:
+    if (train_ratio, val_ratio) == (0.7, 0.15):
         train_end, fit_end = training_boundaries(snapshot_count)
-    elif train_ratio == 0.7 and val_ratio == 0.15:
-        train_end = int(snapshot_count * train_ratio) - 1
-        fit_end = evaluation_start_t(snapshot_count)
-        if not 1 <= train_end < fit_end:
-            raise ValueError("not enough snapshots for nonempty train/val/test splits")
     else:
         train_end = int(snapshot_count * train_ratio) - 1
         fit_end = int(snapshot_count * (train_ratio + val_ratio))
@@ -229,8 +127,6 @@ def prediction_split_config(snapshot_count, train_ratio=0.7, val_ratio=0.15):
     fit_end_t = times["test"][0]
     if (train_ratio, val_ratio) == (0.7, 0.15):
         split_rule = "snapshot_70_15_15_current_query_v1"
-    elif (train_ratio, val_ratio) == (0.55, 0.15):
-        split_rule = "snapshot_55_15_30_v1"
     else:
         split_rule = "custom_snapshot_split_v1"
     return {
@@ -298,21 +194,6 @@ def build_coreness_samples(
     return samples
 
 
-def build_prediction_samples(snapshots, t):
-    """Return every causally observable node at time ``t`` for inference."""
-    if not isinstance(t, int):
-        raise TypeError("t must be an integer snapshot index")
-    if t < 0 or t >= len(snapshots):
-        raise IndexError("t is outside the snapshot range")
-    observed_nodes = set()
-    for snapshot in snapshots[:t + 1]:
-        observed_nodes.update(snapshot["core_dict"])
-    return [
-        CorenessSample(node=int(node), time=t, label=0)
-        for node in sorted(observed_nodes)
-    ]
-
-
 def add_core_history_tokens(
     arrays, snapshots, kmax, lookback=DEFAULT_CORE_HISTORY
 ):
@@ -349,23 +230,6 @@ def add_core_history_tokens(
             history[row, lag] = coreness
     arrays["core_history"] = history
     return arrays
-
-
-def _empty_feature_arrays(sample_count, kmax, top_l, structure_width,
-                          lookback=DEFAULT_CORE_HISTORY):
-    return {
-        "temporal": np.zeros((sample_count, kmax), dtype=np.float32),
-        "core_history": np.zeros((sample_count, lookback), dtype=np.int64),
-        "neighbor_structures": np.zeros(
-            (sample_count, top_l, structure_width), dtype=np.float32
-        ),
-        "time_deltas": np.zeros((sample_count, top_l), dtype=np.float32),
-        "weights": np.zeros((sample_count, top_l), dtype=np.float32),
-        "mask": np.zeros((sample_count, top_l), dtype=np.bool_),
-        "labels": np.zeros(sample_count, dtype=np.int64),
-        "nodes": np.zeros(sample_count, dtype=np.int64),
-        "times": np.zeros(sample_count, dtype=np.int64),
-    }
 
 
 def _empty_indexed_feature_arrays(sample_count, kmax, top_l,
@@ -517,41 +381,6 @@ def prepare_feature_arrays_by_split(
     return arrays_by_split, structure_table
 
 
-def prepare_feature_arrays(
-    snapshots,
-    samples,
-    kmax,
-    hmax,
-    top_l=20,
-    internal_top_k=80,
-    order=4,
-    t_ppr_alpha=0.3,
-    t_ppr_beta=0.5,
-    min_probability=1e-8,
-    t_ppr=None,
-    progress=None,
-):
-    """Materialize one sample collection using incremental T-PPR."""
-    arrays_by_split, structure_table = prepare_feature_arrays_by_split(
-        snapshots,
-        {"samples": samples},
-        kmax=kmax,
-        hmax=hmax,
-        top_l=top_l,
-        internal_top_k=internal_top_k,
-        order=order,
-        t_ppr_alpha=t_ppr_alpha,
-        t_ppr_beta=t_ppr_beta,
-        min_probability=min_probability,
-        t_ppr=t_ppr,
-        progress=progress,
-    )
-    arrays = arrays_by_split["samples"]
-    structure_indices = arrays.pop("structure_indices")
-    arrays["neighbor_structures"] = structure_table[structure_indices]
-    return arrays
-
-
 def prepare_inference_feature_table(
     snapshots,
     nodes,
@@ -597,20 +426,9 @@ def prepare_inference_feature_table(
 
     influences = t_ppr_index.top_neighbor_arrays(nodes)
     mask = influences["mask"]
-    fixed = _current_structure_table(
+    arrays["structure_indices"], structure_table = _current_structure_table(
         t_ppr_index.temporal_ppr, order, hmax, t, influences
     )
-    if fixed is None:
-        # Legacy/manual snapshots or unsupported cache widths retain old behavior.
-        structure_table = TimeSliceStructureFeatureTable(
-            t_ppr_index.temporal_ppr, order=order, hmax=hmax
-        )
-        arrays["structure_indices"] = structure_table.index_many(
-            influences["nodes"], np.full(mask.shape, t, dtype=np.int64), mask
-        )
-        structure_table.materialize()
-    else:
-        arrays["structure_indices"], structure_table = fixed
     np.subtract(
         t, influences["times"].astype(np.int64),
         out=arrays["time_deltas"], where=mask, casting="unsafe",
@@ -619,85 +437,3 @@ def prepare_inference_feature_table(
     arrays["mask"][:] = mask
 
     return arrays, structure_table
-
-
-def prepare_inference_feature_arrays(
-    snapshots,
-    nodes,
-    t,
-    kmax,
-    hmax,
-    t_ppr_index,
-    tcs_index=None,
-    order=4,
-    structure_cache=None,
-    tcs_cache=None,
-    influence_cache=None,
-    core_lookback=DEFAULT_CORE_HISTORY,
-):
-    """Build model inputs only for the requested nodes at one query time.
-
-    ``t_ppr_index`` must already be advanced to ``t``. The three optional caches
-    are scoped to one query time. Reusing them across queries ensures each
-    node's TCS and Top-L influences, and each temporal node's structure
-    representation, are computed at most once at that time.
-    """
-    if not isinstance(t, int) or t < 0 or t >= len(snapshots):
-        raise IndexError("t is outside the snapshot range")
-    if t_ppr_index.current_time != t:
-        raise ValueError("t_ppr_index must be advanced exactly to t")
-    if tcs_index is not None and tcs_index.current_time != t:
-        raise ValueError("tcs_index must be advanced exactly to t")
-    if kmax <= 0:
-        raise ValueError("kmax must be positive")
-    if hmax < 0:
-        raise ValueError("hmax must be non-negative")
-
-    nodes = np.asarray(sorted(set(nodes)), dtype=np.int64)
-    top_l = t_ppr_index.top_l
-    structure_width = order * (hmax + 1)
-    arrays = _empty_feature_arrays(
-        len(nodes), kmax, top_l, structure_width, lookback=core_lookback
-    )
-    arrays["nodes"] = nodes
-    arrays["times"].fill(t)
-    add_core_history_tokens(
-        arrays, snapshots, kmax, lookback=core_lookback
-    )
-    structure_cache = structure_cache if structure_cache is not None else {}
-    tcs_cache = tcs_cache if tcs_cache is not None else {}
-    influence_cache = influence_cache if influence_cache is not None else {}
-
-    for index, node_value in enumerate(nodes):
-        node = int(node_value)
-        temporal = tcs_cache.get(node)
-        if temporal is None:
-            if tcs_index is None:
-                temporal = tcs_representation(
-                    snapshots, node, t, kmax=kmax
-                )
-            else:
-                temporal = tcs_index.representation(node)
-            temporal = temporal.astype(np.float32, copy=False)
-            tcs_cache[node] = temporal
-        arrays["temporal"][index] = temporal
-        influences = influence_cache.get(node)
-        if influences is None:
-            influences = tuple(t_ppr_index.top_neighbors(node))
-            influence_cache[node] = influences
-        for position, influence in enumerate(influences):
-            structure_key = (influence.node, t)
-            structure = structure_cache.get(structure_key)
-            if structure is None:
-                structure = t_ppr_index.temporal_ppr.structure_feature(
-                    influence.node,
-                    t,
-                    order=order,
-                    cmax=hmax,
-                ).astype(np.float32, copy=False)
-                structure_cache[structure_key] = structure
-            arrays["neighbor_structures"][index, position] = structure
-            arrays["time_deltas"][index, position] = t - influence.time
-            arrays["weights"][index, position] = influence.weight
-            arrays["mask"][index, position] = True
-    return arrays

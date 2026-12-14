@@ -5,7 +5,6 @@ from dataclasses import asdict, dataclass
 import hashlib
 from numbers import Integral
 from pathlib import Path
-from typing import Optional
 
 import numba as nb
 from numba import types
@@ -44,20 +43,19 @@ def _edge_array(edges):
 
 @dataclass(frozen=True)
 class SnapshotInferenceConfig:
-    branch: str = "structure"
+    yita: float
+    fit_end_t: int
+    branch: str = "paper_hybrid"
     structure_topk: int = 100
     alpha: float = 0.9
     beta: float = 0.8
     time_topk: int = 15
     time_channels: int = 100
     num_layers: int = 1
-    yita: Optional[float] = None
-    # Latest snapshot used for ANY fitting, including checkpoint selection.
-    fit_end_t: Optional[int] = None
 
     def __post_init__(self):
-        if self.branch not in ("structure", "time", "hybrid", "paper_hybrid"):
-            raise ValueError("unknown EAGLE branch")
+        if self.branch != "paper_hybrid":
+            raise ValueError("expected EAGLE-Hybrid configuration")
         for name in ("structure_topk", "time_channels", "num_layers"):
             _integer(getattr(self, name), name, 1)
         _integer(self.time_topk, "time_topk", 2)
@@ -65,15 +63,9 @@ class SnapshotInferenceConfig:
             raise ValueError("alpha must be in [0, 1]")
         if not np.isfinite(self.beta) or not 0 < self.beta <= 1:
             raise ValueError("beta must be in (0, 1]")
-        if self.yita is not None:
-            if not np.isfinite(self.yita) or not 0 <= self.yita <= np.finfo(np.float32).max:
-                raise ValueError("yita must be finite, nonnegative and fit float32")
-        if self.branch in ("hybrid", "paper_hybrid") and self.yita is None:
-            raise ValueError("hybrid requires an explicitly calibrated yita")
-        if self.fit_end_t is not None:
-            _integer(self.fit_end_t, "fit_end_t")
-        if self.branch != "structure" and self.fit_end_t is None:
-            raise ValueError("time/hybrid require an explicit fit_end_t")
+        if self.yita is None or not np.isfinite(self.yita) or not 0 <= self.yita <= np.finfo(np.float32).max:
+            raise ValueError("yita must be finite, nonnegative and fit float32")
+        _integer(self.fit_end_t, "fit_end_t")
 
 
 @nb.njit
@@ -112,11 +104,11 @@ class EagleSnapshotPredictor:
     a threshold. Structure/Hybrid scores are not probabilities.
     """
 
-    def __init__(self, snapshots, *, config=None, checkpoint=None, device="cpu"):
+    def __init__(self, snapshots, *, config, checkpoint, device="cpu"):
         if len(snapshots) == 0:
             raise ValueError("snapshots must contain at least one snapshot")
         self.snapshots = snapshots
-        self.config = config or SnapshotInferenceConfig()
+        self.config = config
         if not isinstance(self.config, SnapshotInferenceConfig):
             raise TypeError("config must be SnapshotInferenceConfig")
         self.device = torch.device(device)
@@ -125,50 +117,39 @@ class EagleSnapshotPredictor:
         if self.device.type == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA unavailable; use device='cpu'")
 
-        self._model = None
-        self.checkpoint_path = None
-        self.checkpoint_hash = None
-        if self.config.branch == "structure":
-            if checkpoint is not None:
-                raise ValueError("structure does not use a checkpoint")
-        else:
-            if checkpoint is None:
-                raise ValueError("time/hybrid require a Time model checkpoint")
-            self.checkpoint_path = str(Path(checkpoint).resolve())
-            digest = hashlib.sha256()
-            with open(self.checkpoint_path, "rb") as handle:
-                for block in iter(lambda: handle.read(1024 * 1024), b""):
-                    digest.update(block)
-            self.checkpoint_hash = digest.hexdigest()
-            mixer_config = dict(
-                per_graph_size=self.config.time_topk,
-                time_channels=self.config.time_channels,
-                num_layers=self.config.num_layers,
-                use_single_layer=False,
-                device="cpu",
-            )
-            # Construction should not change the caller's random stream.
-            with torch.random.fork_rng(devices=[]):
-                self._model = Mixer_per_node(
-                    mixer_config, {"dim": self.config.time_channels}
-                ).to(self.device).float()
-            self._model.base_model.device = self.device
-            state = torch.load(self.checkpoint_path, map_location="cpu")
-            self._model.load_state_dict(state, strict=True)
-            if not all(torch.isfinite(value).all().item()
-                       for value in self._model.state_dict().values()):
-                raise ValueError("checkpoint contains non-finite parameters")
-            self._model.eval()
-            for parameter in self._model.parameters():
-                parameter.requires_grad_(False)
+        self.checkpoint_path = str(Path(checkpoint).resolve())
+        digest = hashlib.sha256()
+        with open(self.checkpoint_path, "rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        self.checkpoint_hash = digest.hexdigest()
+        mixer_config = dict(
+            per_graph_size=self.config.time_topk,
+            time_channels=self.config.time_channels,
+            num_layers=self.config.num_layers,
+            use_single_layer=False,
+            device="cpu",
+        )
+        # Construction should not change the caller's random stream.
+        with torch.random.fork_rng(devices=[]):
+            self._model = Mixer_per_node(
+                mixer_config, {"dim": self.config.time_channels}
+            ).to(self.device).float()
+        self._model.base_model.device = self.device
+        state = torch.load(self.checkpoint_path, map_location="cpu")
+        self._model.load_state_dict(state, strict=True)
+        if not all(torch.isfinite(value).all().item()
+                   for value in self._model.state_dict().values()):
+            raise ValueError("checkpoint contains non-finite parameters")
+        self._model.eval()
+        for parameter in self._model.parameters():
+            parameter.requires_grad_(False)
 
-        self._structure = None
-        if self.config.branch != "time":
-            # Preserve the original external EAGLE TPPR numeric types.
-            self._structure = tppr_node_finder(
-                0, self.config.structure_topk, float(self.config.alpha),
-                float(self.config.beta), "mul_wo_norm",
-            )
+        # Preserve the original external EAGLE TPPR numeric types.
+        self._structure = tppr_node_finder(
+            0, self.config.structure_topk, float(self.config.alpha),
+            float(self.config.beta), "mul_wo_norm",
+        )
         self._node_mapping = {}
         self._histories = []
         self._prepared_t = None
@@ -177,7 +158,6 @@ class EagleSnapshotPredictor:
         self._recency = np.empty(0, dtype=np.float32)
         self._cold_recency = np.float32(1)
         self._padding_delta = np.float32(1)
-        self._mean_delta = np.float32(1)
 
     @property
     def prepared_t(self):
@@ -202,17 +182,14 @@ class EagleSnapshotPredictor:
             "history_policy": "deduplicated_undirected_edges_per_snapshot",
             "time_unit": "snapshot_index",
             "time_sampling": "last",
-            "hybrid_normalization": "observed_nodes_at_frozen_boundary",
             "structure_runtime_dtype": "float64",
-            "neural_and_score_dtype": "float32",
             "padding_delta": float(self._padding_delta),
-            "mean_delta": float(self._mean_delta),
         }
 
     def prepare_time(self, t):
         """Advance through t once, never reading any snapshot beyond t."""
         t = _integer(t, "t")
-        if self.config.fit_end_t is not None and t < self.config.fit_end_t:
+        if t < self.config.fit_end_t:
             raise ValueError("t precedes fit_end_t; fitted parameters would leak future data")
         return self.initialize_time(t)
 
@@ -239,7 +216,7 @@ class EagleSnapshotPredictor:
                 self._prepared_t = snapshot_t
         finally:
             # A later lazy read may fail after earlier snapshots were committed.
-            if self._model is not None and self.prepared_t is not None:
+            if self.prepared_t is not None:
                 self._prepare_recency()
         return self.metadata
 
@@ -247,26 +224,22 @@ class EagleSnapshotPredictor:
         new_nodes = sorted(set(edges.ravel().tolist()) - self._node_mapping.keys())
         for node in new_nodes:
             self._node_mapping[node] = len(self._node_mapping)
-            if self._model is not None:
-                self._histories.append(deque(maxlen=self.config.time_topk))
-        if self._structure is not None:
-            _grow_structure(self._structure, len(self._node_mapping))
+            self._histories.append(deque(maxlen=self.config.time_topk))
+        _grow_structure(self._structure, len(self._node_mapping))
         if not len(edges):
             return
         mapped = np.asarray(
             [(self._node_mapping[int(u)], self._node_mapping[int(v)]) for u, v in edges],
             dtype=np.int64,
         )
-        if self._structure is not None:
-            # This mutating original API is used ONLY for observed history.
-            # With zero negatives its incidental pre-update scores are discarded.
-            self._structure.precompute_link_prediction(
-                np.concatenate((mapped[:, 0], mapped[:, 1])), 0
-            )
-        if self._model is not None:
-            for source, target in mapped:
-                self._histories[source].append(t)
-                self._histories[target].append(t)
+        # This mutating original API is used ONLY for observed history.
+        # With zero negatives its incidental pre-update scores are discarded.
+        self._structure.precompute_link_prediction(
+            np.concatenate((mapped[:, 0], mapped[:, 1])), 0
+        )
+        for source, target in mapped:
+            self._histories[source].append(t)
+            self._histories[target].append(t)
 
     def _prepare_recency(self):
         target = self.prepared_t + 1
@@ -277,17 +250,8 @@ class EagleSnapshotPredictor:
             (sum(target - time for time in history) + (topk - len(history)) * padding) / topk
             for history in self._histories
         ], dtype=np.float32)
-        if self.config.branch == "paper_hybrid":
-            self._recency = np.exp(-averages)
-            self._cold_recency = np.exp(-self._padding_delta)
-            return
-        self._mean_delta = np.float32(averages.mean()) if len(averages) else np.float32(1)
-        self._recency = np.exp(
-            np.float32(1) - averages / self._mean_delta
-        ).astype(np.float32)
-        self._cold_recency = np.float32(
-            np.exp(np.float32(1) - self._padding_delta / self._mean_delta)
-        )
+        self._recency = np.exp(-averages)
+        self._cold_recency = np.exp(-self._padding_delta)
 
     def _encode_nodes(self, node_ids, target_t):
         deltas, indices = [], []
@@ -301,7 +265,7 @@ class EagleSnapshotPredictor:
         positions = torch.tensor(indices, dtype=torch.long, device=self.device)
         return self._model.base_model(times, positions, len(node_ids))
 
-    def _time_scores(self, mapped, target_t, undirected):
+    def _time_scores(self, mapped, target_t):
         nodes, inverse = np.unique(mapped, return_inverse=True)
         embeddings = self._encode_nodes(nodes, target_t)
         indices = torch.as_tensor(inverse.reshape(-1, 2), dtype=torch.long,
@@ -314,9 +278,7 @@ class EagleSnapshotPredictor:
                 torch.relu(decoder.src_fc(left) + decoder.dst_fc(right))
             ).squeeze(1).sigmoid()
 
-        probabilities = score(source, target)
-        if undirected:
-            probabilities = (probabilities + score(target, source)) * 0.5
+        probabilities = (score(source, target) + score(target, source)) * 0.5
         # The event CLI uses zero logits for a wholly empty batch. Make the
         # analogous cold/cold fallback per edge, independent of its batch.
         cold = torch.as_tensor((mapped < 0).all(axis=1), device=self.device)
@@ -326,7 +288,7 @@ class EagleSnapshotPredictor:
     @torch.no_grad()
     def paper_components(self, edges):
         """Equation (11) intercept and slope, for validation and test alike."""
-        if self.prepared_t is None or self.config.branch != "paper_hybrid":
+        if self.prepared_t is None:
             raise ValueError("paper_hybrid history required")
         mapped = np.asarray([(self._node_mapping.get(int(u), -1),
                               self._node_mapping.get(int(v), -1))
@@ -334,59 +296,31 @@ class EagleSnapshotPredictor:
         weights = np.full(mapped.shape, self._cold_recency, dtype=np.float32)
         known = mapped >= 0
         weights[known] = self._recency[mapped[known]]
-        temporal = self._time_scores(mapped, self.prepared_t + 1, True)
+        temporal = self._time_scores(mapped, self.prepared_t + 1)
         return _structure_scores(self._structure, mapped), weights.sum(axis=1) * temporal
 
     @torch.no_grad()
-    def score_edges(self, edges, target_t=None, *, batch_size=65536, undirected=True):
+    def score_edges(self, edges, target_t=None, *, batch_size=65536):
         """Return float32 scores in input order without updating history.
 
-        undirected=True averages the two Time probabilities. Structure is
-        symmetric. Hybrid uses boundary-wide recency weights, not batch stats.
+        Average both Time directions and combine with symmetric structure.
         Only the immediate next snapshot is supported; target_t defaults to it.
         """
         if self.prepared_t is None:
             raise RuntimeError("call prepare_time(t) before scoring")
-        if self.config.fit_end_t is not None and self.prepared_t < self.config.fit_end_t:
+        if self.prepared_t < self.config.fit_end_t:
             raise ValueError("prepared history precedes fit_end_t")
         target_t = self.prepared_t + 1 if target_t is None else _integer(target_t, "target_t")
         if target_t != self.prepared_t + 1:
             raise ValueError("target_t must equal prepared_t + 1")
         batch_size = _integer(batch_size, "batch_size", 1)
-        if not isinstance(undirected, (bool, np.bool_)):
-            raise ValueError("undirected must be boolean")
         edges = _edge_array(edges)
         result = np.empty(len(edges), dtype=np.float32)
         for start in range(0, len(edges), batch_size):
             batch = edges[start:start + batch_size]
-            if self.config.branch == "paper_hybrid":
-                if not undirected:
-                    raise ValueError("paper_hybrid requires undirected pairs")
-                structure, slope = self.paper_components(batch)
-                values = structure + np.float32(self.config.yita) * slope
-                if not np.isfinite(values).all():
-                    raise FloatingPointError("non-finite hybrid score")
-                result[start:start + len(batch)] = values
-                continue
-            mapped = np.asarray([
-                (self._node_mapping.get(int(u), -1), self._node_mapping.get(int(v), -1))
-                for u, v in batch
-            ], dtype=np.int64)
-            structure = (_structure_scores(self._structure, mapped)
-                         if self._structure is not None else None)
-            if self.config.branch == "structure":
-                values = structure
-            else:
-                time = self._time_scores(mapped, target_t, undirected)
-                if self.config.branch == "time":
-                    values = time
-                else:
-                    weights = np.full(mapped.shape, self._cold_recency, dtype=np.float32)
-                    known = mapped >= 0
-                    weights[known] = self._recency[mapped[known]]
-                    factor = np.float32(self.config.yita) * weights.mean(axis=1)
-                    values = structure + factor * time
+            structure, slope = self.paper_components(batch)
+            values = structure + np.float32(self.config.yita) * slope
             if not np.isfinite(values).all():
-                raise FloatingPointError("non-finite edge scores")
+                raise FloatingPointError("non-finite hybrid score")
             result[start:start + len(batch)] = values
         return result

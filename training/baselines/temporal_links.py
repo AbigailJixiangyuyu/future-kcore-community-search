@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from torch.nn.functional import binary_cross_entropy_with_logits
 
-from datasets.baseline_split import CURRENT_SPLIT, LEGACY_SPLIT, training_boundaries
+from datasets.baseline_split import CURRENT_SPLIT, training_boundaries
 from datasets.dataset_builder import build_snapshots
 from methods.temporal_links import SnapshotLinks, canonical_edges
 from methods.baseline_names import AUTHOR_MODELS
@@ -79,8 +79,8 @@ def run_epoch(link, optimizer, train_end, fit_end, batch_size, seed, epoch):
 
 
 def train(method, snapshots, output, *, device, epochs=50, batch_size=128, seed=42,
-          split_rule=CURRENT_SPLIT, dataset=None):
-    train_end, fit_end = training_boundaries(len(snapshots), split_rule)
+          dataset=None):
+    train_end, fit_end = training_boundaries(len(snapshots))
     torch.manual_seed(seed)
     train_nodes = None
     if method == "graphmixer":
@@ -102,7 +102,7 @@ def train(method, snapshots, output, *, device, epochs=50, batch_size=128, seed=
                 "dataset": dataset, "config": getattr(link.adapter, "config", {}),
                 "layers": link.adapter.layers, "neighbors": link.adapter.neighbors,
                 "seed": seed, "epoch": epoch, "loss": loss, "batch_size": batch_size,
-                "snapshot_count": len(snapshots), "split_rule": split_rule,
+                "snapshot_count": len(snapshots), "split_rule": CURRENT_SPLIT,
                 "train_end_t": train_end, "fit_end_t": fit_end,
                 "history_sha256": link.history.digest.hexdigest(),
                 "weights": {k: v.detach().cpu() for k, v in link.parameters().items()},
@@ -123,13 +123,12 @@ def main():
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--split-rule", choices=(CURRENT_SPLIT, LEGACY_SPLIT), default=CURRENT_SPLIT)
     args = parser.parse_args()
     if min(args.epochs, args.batch_size) <= 0 or args.seed < 0:
         parser.error("expected positive epochs/batch size and nonnegative seed")
     snapshots = build_snapshots(args.slices_dir)[0]
     train(args.method, snapshots, args.output_dir, device=args.device, epochs=args.epochs,
-          batch_size=args.batch_size, seed=args.seed, split_rule=args.split_rule,
+          batch_size=args.batch_size, seed=args.seed,
           dataset=args.dataset or args.slices_dir.parents[1].name)
 
 

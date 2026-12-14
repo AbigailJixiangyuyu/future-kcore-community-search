@@ -7,8 +7,6 @@ import sys
 
 import numpy as np
 
-from datasets.dataset_builder import build_snapshots
-
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1] / "third_party" / "EAGLE"
 
@@ -55,11 +53,7 @@ class SnapshotEdges:
         return rows[:, :2].astype(np.int64, copy=False)
 
 
-def load_snapshot_edges(slices_dir):
-    return SnapshotEdges(build_snapshots(slices_dir)[0])
-
-
-def load_predictor(snapshots, *, config, checkpoint=None, device="cpu", eagle_root=DEFAULT_ROOT):
+def load_predictor(snapshots, *, config, checkpoint, device="cpu", eagle_root=DEFAULT_ROOT):
     runtime = load_runtime(eagle_root)
     return runtime.EagleSnapshotPredictor(
         SnapshotEdges(snapshots), config=config, checkpoint=checkpoint, device=device,

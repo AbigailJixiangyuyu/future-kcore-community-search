@@ -16,7 +16,15 @@ class PredictedEdgeResult:
     node_update_count: int
     reprocessed_node_count: int
     core_updates: tuple
-    edge_case_counts: tuple
+    edge_cases: dict
+
+    @property
+    def edge_case_counts(self):
+        """Only the single-query CLI requests attribution statistics."""
+        counts = [0, 0, 0]
+        for case in self.edge_cases.values():
+            counts[case - 1] += 1
+        return tuple(counts)
 
     @property
     def edge_case_ratios(self):
@@ -39,31 +47,6 @@ class PredictedEdgeResult:
             "case3_lowered_node_count": count,
             "case3_lowered_node_ratio": count / len(self.nodes) if self.nodes else None,
         }
-
-
-class _LazySecondScores:
-    """Two-hop scores for callers supplying only current-time rows."""
-
-    def __init__(self, direct):
-        self.direct = direct
-        self.ordered = {}
-        self.cache = {}
-
-    def _ordered_row(self, node):
-        if node not in self.ordered:
-            # Preserve the eager implementation's floating-point sum order.
-            self.ordered[node] = tuple(sorted(self.direct[node].items()))
-        return self.ordered[node]
-
-    def __getitem__(self, node):
-        if node not in self.cache:
-            paths = {}
-            for middle, first_score in self._ordered_row(node):
-                for candidate, score in self._ordered_row(middle):
-                    if candidate != node:
-                        paths[candidate] = paths.get(candidate, 0.0) + first_score * score
-            self.cache[node] = paths
-        return self.cache[node]
 
 
 class _TemporalSecondScores:
@@ -108,28 +91,14 @@ class _TemporalSecondScores:
         return scores
 
 
-class _ReverseCandidateDependencies:
-    """Expand one/two-hop reverse dependencies on demand, without score rows."""
-
-    def __init__(self, direct):
-        self.reverse = {v: set() for v in direct}
-        for source, candidates in direct.items():
-            for candidate in candidates:
-                self.reverse[candidate].add(source)
-
-    def __getitem__(self, node):
-        affected = set(self.reverse[node])
-        for middle in self.reverse[node]:
-            affected.update(self.reverse[middle])
-        affected.discard(node)
-        return affected
-
-
 class _TemporalCandidateDependencies:
     """Find visited sources using a lowered endpoint in either candidate list."""
 
     def __init__(self, direct, second):
-        self.reverse_direct = _ReverseCandidateDependencies(direct).reverse
+        self.reverse_direct = {node: set() for node in direct}
+        for source, candidates in direct.items():
+            for candidate in candidates:
+                self.reverse_direct[candidate].add(source)
         self.second = second
         self.pending_sources = []
         self.sources_by_row = {}
@@ -157,56 +126,30 @@ class _TemporalCandidateDependencies:
 
 
 def generate_predicted_edges(nodes, predicted_coreness, influences_for_node, k,
-                             *, scores_for_node=None, query_time=None,
-                             historical_scores=None):
-    """Use cached raw T-PPR candidates inside the fixed BFS node set.
+                             *, scores_for_node, query_time, historical_scores):
+    """Generate edges inside the fixed BFS set without mutating shared scores.
 
-    First-order scores sum temporal records by vertex. When query_time and
-    historical_scores(u, time) are supplied, each raw (u, arrival, score)
-    record uses the merged endpoint scores as of min(arrival + 1, query_time).
-    Callers with only current-time rows use the static two-hop closure.
-    Original predictions are copied, never modified. When a core decreases,
-    already-visited affected nodes are revalidated before first-time visits
-    continue. Unvisited nodes simply see the latest state when first visited.
-    Optional scores_for_node supplies already-merged raw score dictionaries;
-    these are read-only and still filtered by this query's node set.
+    First-order rows are merged by vertex. Each raw first-leg record uses
+    the historical second-leg row at min(arrival + 1, query_time).
     """
-    if (query_time is None) != (historical_scores is None):
-        raise ValueError("query_time and historical_scores must be supplied together")
-    if historical_scores is not None and influences_for_node is None:
-        raise ValueError("historical scoring requires raw first-leg records")
     if not isinstance(k, Integral) or k < 1:
         raise ValueError("k must be a positive integer")
     nodes = set(nodes)
-    for node in nodes:
+    effective = {}
+    direct = {}
+    for node in sorted(nodes):
         value = predicted_coreness[node]
         if not isinstance(value, Integral) or value < 0:
             raise ValueError("predicted coreness must be a nonnegative integer")
-
-    direct = {}
-    for node in sorted(nodes):
-        if scores_for_node is not None:
-            direct[node] = {
-                candidate: score for candidate, score in scores_for_node(node).items()
-                if candidate in nodes and candidate != node
-            }
-            continue
-        scores = {}
-        for influence in influences_for_node(node):
-            candidate = influence.node
-            if candidate in nodes and candidate != node:
-                scores[candidate] = scores.get(candidate, 0.0) + influence.score
-        direct[node] = scores
-    if historical_scores is None:
-        second = _LazySecondScores(direct)
-    else:
-        second = _TemporalSecondScores(
-            direct, influences_for_node, historical_scores, query_time,
-        )
-    engine = _ImmediateEdgePropagation(
-        {node: int(predicted_coreness[node]) for node in nodes}, direct, second, k
+        effective[node] = int(value)
+        direct[node] = {
+            candidate: score for candidate, score in scores_for_node(node).items()
+            if candidate in nodes and candidate != node
+        }
+    second = _TemporalSecondScores(
+        direct, influences_for_node, historical_scores, query_time,
     )
-    return engine.run()
+    return _ImmediateEdgePropagation(effective, direct, second, k).run()
 
 
 class _ImmediateEdgePropagation:
@@ -226,25 +169,15 @@ class _ImmediateEdgePropagation:
         self.owners = {v: set() for v in effective}
         self.adjacency = {v: set() for v in effective}
         self.edge_cases = {}
-        if isinstance(second, _TemporalSecondScores):
-            self.dependents = _TemporalCandidateDependencies(direct, second)
-        elif isinstance(second, _LazySecondScores):
-            self.dependents = _ReverseCandidateDependencies(direct)
-        else:
-            # Explicit candidate tables used by low-level callers may differ
-            # from the two-hop closure; preserve their exact dependencies.
-            self.dependents = {v: set() for v in effective}
-            for source in effective:
-                for candidate in set(direct[source]) | set(second[source]):
-                    self.dependents[candidate].add(source)
+        self.dependents = _TemporalCandidateDependencies(direct, second)
         self.rankings = {}
         for source in effective:
             self.rankings[source] = (
                 sorted(direct[source], key=lambda v: (-direct[source][v], v)),
                 None,
             )
-        self.visited = set()
-        self.process_counts = {v: 0 for v in effective}
+        self.capacities = {}
+        self.update_count = 0
         self.core_updates = []
         self.heap = []
         self.queued = {}
@@ -275,7 +208,7 @@ class _ImmediateEdgePropagation:
         heapq.heappush(self.heap, entry)
 
     def _revalidate(self, nodes):
-        for node in sorted(set(nodes) & self.visited):
+        for node in sorted(self.capacities.keys() & nodes):
             self._enqueue(node, urgent=True)
 
     def _add_selection(self, source, target, case):
@@ -322,17 +255,15 @@ class _ImmediateEdgePropagation:
         self._revalidate(affected)
 
     def _process_node(self, node):
-        if (
-            node not in self.visited
-            and isinstance(self.dependents, _TemporalCandidateDependencies)
-        ):
+        if node not in self.capacities:
             self.dependents.visit(node)
-        self.visited.add(node)
-        self.process_counts[node] += 1
+        self.update_count += 1
+        # Decreasing a candidate's core requeues its visited dependents, so
+        # the last capacity computed for each node is also its final value.
+        capacity = self.capacities[node] = self._capacity(node)
         core = self.effective[node]
         if core == 0:
             return
-        capacity = self._capacity(node)
         if capacity >= core:
             eligible = [v for v in self.rankings[node][0]
                         if self.effective[v] >= core]
@@ -375,18 +306,11 @@ class _ImmediateEdgePropagation:
             self._process_node(node)
         return PredictedEdgeResult(
             nodes=tuple(sorted(self.effective)),
-            edges=tuple(sorted(
-                (u, v) for u, neighbors in self.adjacency.items()
-                for v in neighbors if u < v
-            )),
-            h_max={v: self._capacity(v) for v in sorted(self.effective)},
-            effective_coreness=dict(self.effective),
-            node_update_count=sum(self.process_counts.values()),
-            reprocessed_node_count=sum(max(0, count - 1)
-                                       for count in self.process_counts.values()),
+            edges=tuple(sorted(self.edge_cases)),
+            h_max=self.capacities,
+            effective_coreness=self.effective,
+            node_update_count=self.update_count,
+            reprocessed_node_count=self.update_count - len(self.capacities),
             core_updates=tuple(self.core_updates),
-            edge_case_counts=tuple(
-                sum(case == i for case in self.edge_cases.values())
-                for i in (1, 2, 3)
-            ),
+            edge_cases=self.edge_cases,
         )

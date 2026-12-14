@@ -34,7 +34,7 @@ def calibration_path(spec):
 def binding(spec):
     manifest = json.loads((Path(spec["slices_dir"]) / "metadata.json").read_text())
     count = len(manifest["slices"])
-    train, fit = training_boundaries(count, CURRENT_SPLIT)
+    train, fit = training_boundaries(count)
     prefix = json.dumps(manifest["slices"][:fit + 1], sort_keys=True).encode()
     return dict(protocol=PROTOCOL, method=spec["method"], dataset=spec["dataset"],
                 checkpoint_sha256=file_hash(spec["checkpoint"]),

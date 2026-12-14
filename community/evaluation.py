@@ -17,8 +17,7 @@ from methods.baseline_names import AUTHOR_MODELS
 
 KS = (3, 4, 5, 6, 7)
 BATCH_SIZES = {
-    "ours": 512, "zebra": 65536, "eagle": 65536,
-    "swift": 128, "tfwaveformer": 128, "prism": 128,
+    "ours": 512, "tfwaveformer": 128,
     "tgat": 128, "tgn": 128, "graphmixer": 128, "dygformer": 128, "eagle_hybrid": 65536,
 }
 TIMING_SCOPE = "q_k_t_to_materialized_nodes_and_edges_after_snapshot_update"
@@ -78,31 +77,6 @@ class OursQueries:
         return CommunityResult.from_edges(prediction.community, generated.edges)
 
 
-class ZebraQueries:
-    def __init__(self, predictor):
-        from community.baselines.zebra_runtime import TimedZebraSession
-        self.session = TimedZebraSession(predictor)
-
-    @property
-    def snapshots(self):
-        return self.session.predictor.snapshots
-
-    def prepare_time(self, t):
-        self.session.prepare(t)
-
-    def predict_candidate_edges(self, q, k, t):
-        if self.session.t != t:
-            self.prepare_time(t)
-        graph = self.session.query(q, k, t, candidate_only=True)
-        return graph.nodes, graph.iter_edges()
-
-    def query_community(self, q, k, t):
-        if self.session.t != t:
-            self.prepare_time(t)
-        community, graph, _timing = self.session.query(q, k, t)
-        return CommunityResult.from_edges(community, graph.induced_edges(community))
-
-
 def load_link_predictor(spec, *, device):
     """Return snapshots and the checkpoint's link scorer before community recovery."""
     method = spec["method"]
@@ -117,34 +91,10 @@ def load_link_predictor(spec, *, device):
         from methods.eagle import load_paper_predictor
         snapshots = build_snapshots(slices)[0]
         return snapshots, load_paper_predictor(snapshots, spec, device)
-    if method == "eagle":
-        from community.baselines.eagle import load_eagle_run
-        return load_eagle_run(slices, checkpoint, config_path=spec["config"], device=device)
-    if method == "prism":
-        from methods.prism import load_predictor
-        link, snapshots = load_predictor(slices, checkpoint, device)
-        return snapshots, link
     if method == "tfwaveformer":
         from methods.tfwaveformer import load_predictor
         link = load_predictor(slices, checkpoint, device)
         return link.snapshots.snapshots, link
-    if method == "swift":
-        from methods.swift_snapshot import load_predictor
-        if torch.device(device).type != "cuda":
-            raise ValueError("SWIFT requires a CUDA device and its bundled DGL runtime")
-        torch.cuda.set_device(torch.device(device))
-        link = load_predictor(slices, checkpoint)
-        return link.snapshots.snapshots, link
-    if method == "zebra":
-        from community.baselines.zebra import DEFAULT_ZEBRA_ROOT, _load_zebra_predictor
-        from community.baselines.zebra_runtime import ZebraSnapshotLinks
-        from datasets.dataset_builder import build_snapshots
-        snapshots = build_snapshots(slices)[0]
-        dataset = spec["zebra_dataset"]
-        zebra = _load_zebra_predictor(DEFAULT_ZEBRA_ROOT, dataset, checkpoint, device)
-        return snapshots, ZebraSnapshotLinks(
-            zebra, DEFAULT_ZEBRA_ROOT / "data" / dataset, len(snapshots),
-        )
     raise ValueError("unknown link prediction method: " + method)
 
 
@@ -162,34 +112,18 @@ def build_predictor(spec, *, device, threshold=0.5, batch_size=None):
             slices_dir=slices, checkpoint=checkpoint, device=device, batch_size=batch_size,
         ))
         return OursQueries(predictor)
-    if method == "zebra":
-        from community.baselines.zebra import _build_predictor, DEFAULT_ZEBRA_ROOT
-        predictor, _ = _build_predictor(SimpleNamespace(
-            slices_dir=slices, checkpoint=checkpoint, device=device,
-            zebra_root=DEFAULT_ZEBRA_ROOT, zebra_dataset=spec["zebra_dataset"],
-            threshold=threshold, pair_batch_size=batch_size,
-            cache_dir=None, state_cache_dir="",
-        ))
-        return ZebraQueries(predictor)
-    if method in ("eagle", "eagle_hybrid"):
+    if method == "eagle_hybrid":
         from community.baselines.eagle import EagleCommunityPredictor
         snapshots, scorer = load_link_predictor(spec, device=device)
         return EagleCommunityPredictor(
             snapshots, scorer, threshold=threshold, pair_batch_size=batch_size,
         )
-    if method == "prism":
-        from community.baselines.prism import PrismCommunityPredictor
-        return PrismCommunityPredictor(slices, checkpoint, device, threshold, batch_size)
     if method == "tfwaveformer":
         from community.baselines.tfwaveformer import TFWaveFormerCommunityPredictor
         snapshots, link = load_link_predictor(spec, device=device)
         return TFWaveFormerCommunityPredictor(
             snapshots, link, threshold=threshold, batch_size=batch_size,
         )
-    if method == "swift":
-        from community.baselines.swift import SwiftCommunity
-        snapshots, link = load_link_predictor(spec, device=device)
-        return SwiftCommunity(snapshots, link, threshold, batch_size)
     raise ValueError("unknown method: " + method)
 
 

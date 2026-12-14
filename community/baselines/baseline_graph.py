@@ -13,24 +13,6 @@ if "ulong" not in np.__dict__:
     np.ulong = np.uint64
 
 
-def historical_community_union(snapshots, q, k, t):
-    """Union q's connected k-core communities in snapshots 0..t."""
-    if not isinstance(t, int) or t < 0 or t >= len(snapshots):
-        raise IndexError("t is outside the snapshot range")
-    if k <= 0:
-        raise ValueError("k must be positive")
-    candidate = set()
-    for snapshot in snapshots[:t + 1]:
-        k_info = snapshot.get("k_core_comps", {}).get(k)
-        if k_info is None or q not in k_info["node_set"]:
-            continue
-        for component in k_info["components"]:
-            if q in component:
-                candidate.update(component)
-                break
-    return frozenset(candidate)
-
-
 def component_after_peeling(nodes, edges, q, k):
     """Return q's connected component of the induced k-core graph."""
     adjacency = {node: set() for node in nodes}
