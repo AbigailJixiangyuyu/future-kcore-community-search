@@ -56,8 +56,8 @@ class SnapshotInferenceConfig:
     fit_end_t: Optional[int] = None
 
     def __post_init__(self):
-        if self.branch not in ("structure", "time", "hybrid"):
-            raise ValueError("branch must be structure, time, or hybrid")
+        if self.branch not in ("structure", "time", "hybrid", "paper_hybrid"):
+            raise ValueError("unknown EAGLE branch")
         for name in ("structure_topk", "time_channels", "num_layers"):
             _integer(getattr(self, name), name, 1)
         _integer(self.time_topk, "time_topk", 2)
@@ -68,7 +68,7 @@ class SnapshotInferenceConfig:
         if self.yita is not None:
             if not np.isfinite(self.yita) or not 0 <= self.yita <= np.finfo(np.float32).max:
                 raise ValueError("yita must be finite, nonnegative and fit float32")
-        if self.branch == "hybrid" and self.yita is None:
+        if self.branch in ("hybrid", "paper_hybrid") and self.yita is None:
             raise ValueError("hybrid requires an explicitly calibrated yita")
         if self.fit_end_t is not None:
             _integer(self.fit_end_t, "fit_end_t")
@@ -212,10 +212,15 @@ class EagleSnapshotPredictor:
     def prepare_time(self, t):
         """Advance through t once, never reading any snapshot beyond t."""
         t = _integer(t, "t")
-        if t >= len(self.snapshots):
-            raise IndexError("t is outside the snapshot sequence")
         if self.config.fit_end_t is not None and t < self.config.fit_end_t:
             raise ValueError("t precedes fit_end_t; fitted parameters would leak future data")
+        return self.initialize_time(t)
+
+    def initialize_time(self, t):
+        """Replay observed history without permitting queries before the fitted boundary."""
+        t = _integer(t, "t")
+        if t >= len(self.snapshots):
+            raise IndexError("t is outside the snapshot sequence")
         if self.prepared_t is not None:
             if t < self.prepared_t:
                 raise ValueError("cannot move history backwards; construct a new predictor")
@@ -272,6 +277,10 @@ class EagleSnapshotPredictor:
             (sum(target - time for time in history) + (topk - len(history)) * padding) / topk
             for history in self._histories
         ], dtype=np.float32)
+        if self.config.branch == "paper_hybrid":
+            self._recency = np.exp(-averages)
+            self._cold_recency = np.exp(-self._padding_delta)
+            return
         self._mean_delta = np.float32(averages.mean()) if len(averages) else np.float32(1)
         self._recency = np.exp(
             np.float32(1) - averages / self._mean_delta
@@ -315,6 +324,20 @@ class EagleSnapshotPredictor:
         return probabilities.cpu().numpy().astype(np.float32, copy=False)
 
     @torch.no_grad()
+    def paper_components(self, edges):
+        """Equation (11) intercept and slope, for validation and test alike."""
+        if self.prepared_t is None or self.config.branch != "paper_hybrid":
+            raise ValueError("paper_hybrid history required")
+        mapped = np.asarray([(self._node_mapping.get(int(u), -1),
+                              self._node_mapping.get(int(v), -1))
+                             for u, v in edges], dtype=np.int64).reshape(-1, 2)
+        weights = np.full(mapped.shape, self._cold_recency, dtype=np.float32)
+        known = mapped >= 0
+        weights[known] = self._recency[mapped[known]]
+        temporal = self._time_scores(mapped, self.prepared_t + 1, True)
+        return _structure_scores(self._structure, mapped), weights.sum(axis=1) * temporal
+
+    @torch.no_grad()
     def score_edges(self, edges, target_t=None, *, batch_size=65536, undirected=True):
         """Return float32 scores in input order without updating history.
 
@@ -324,6 +347,8 @@ class EagleSnapshotPredictor:
         """
         if self.prepared_t is None:
             raise RuntimeError("call prepare_time(t) before scoring")
+        if self.config.fit_end_t is not None and self.prepared_t < self.config.fit_end_t:
+            raise ValueError("prepared history precedes fit_end_t")
         target_t = self.prepared_t + 1 if target_t is None else _integer(target_t, "target_t")
         if target_t != self.prepared_t + 1:
             raise ValueError("target_t must equal prepared_t + 1")
@@ -334,6 +359,15 @@ class EagleSnapshotPredictor:
         result = np.empty(len(edges), dtype=np.float32)
         for start in range(0, len(edges), batch_size):
             batch = edges[start:start + batch_size]
+            if self.config.branch == "paper_hybrid":
+                if not undirected:
+                    raise ValueError("paper_hybrid requires undirected pairs")
+                structure, slope = self.paper_components(batch)
+                values = structure + np.float32(self.config.yita) * slope
+                if not np.isfinite(values).all():
+                    raise FloatingPointError("non-finite hybrid score")
+                result[start:start + len(batch)] = values
+                continue
             mapped = np.asarray([
                 (self._node_mapping.get(int(u), -1), self._node_mapping.get(int(v), -1))
                 for u, v in batch

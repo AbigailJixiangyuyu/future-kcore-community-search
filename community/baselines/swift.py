@@ -9,6 +9,7 @@ from datasets.baseline_eval import (evaluation_start_t, load_test_samples,
 from datasets.dataset_builder import build_snapshots
 from methods.swift_snapshot import load_predictor
 from community.baselines.baseline_graph import component_from_adjacency
+from community.result import CommunityResult
 
 
 class SwiftCommunity:
@@ -25,9 +26,19 @@ class SwiftCommunity:
         self.communities = {k: {} for k in range(3, 8)}
 
     def prepare_time(self, t):
-        if not self.predictor.fit_end_t <= t < len(self.snapshots) - 1 or t < self.t:
+        self._prepare_time(t, initializing=False)
+
+    def initialize_time(self, t):
+        self._prepare_time(t, initializing=True)
+
+    def _prepare_time(self, t, *, initializing):
+        minimum = 0 if initializing else self.predictor.fit_end_t
+        if not minimum <= t < len(self.snapshots) - 1 or t < self.t:
             raise ValueError("invalid or backwards query time")
-        self.predictor.prepare_time(t)
+        if initializing:
+            self.predictor.initialize_time(t)
+        else:
+            self.predictor.prepare_time(t)
         for i in range(self.t + 1, t + 1):
             snapshot = self.snapshots[i]
             for u, v, *_ in snapshot["edge_list"]:
@@ -46,12 +57,14 @@ class SwiftCommunity:
             raise ValueError("community evaluation supports only k=3..7")
         return set(self.communities[k].get(q, ()))
 
-    def predict(self, q, k, t):
+    def _predict_adjacency(self, q, k, t):
         if t != self.t:
             raise ValueError("prepare_time(t) before querying")
+        if t < self.predictor.fit_end_t:
+            raise ValueError("query time precedes fit_end_t")
         candidate = self.candidate(q, k)
         if q not in candidate:
-            return frozenset()
+            return {}
         pairs = sorted(edge for edge in self.edges if edge[0] in candidate
                        and edge[1] in candidate)
         neighbors = {node: set() for node in candidate}
@@ -63,7 +76,27 @@ class SwiftCommunity:
                 if score >= self.threshold:
                     neighbors[u].add(v)
                     neighbors[v].add(u)
-        return component_from_adjacency(neighbors, q, k)
+        return neighbors
+
+    def predict(self, q, k, t):
+        return component_from_adjacency(self._predict_adjacency(q, k, t), q, k)
+
+    def predict_candidate_edges(self, q, k, t):
+        if self.t != t:
+            self.prepare_time(t)
+        adjacency = self._predict_adjacency(q, k, t)
+        return adjacency.keys(), ((u, v) for u, neighbors in adjacency.items()
+                                  for v in neighbors if u < v)
+
+    def query_community(self, q, k, t):
+        if self.t != t:
+            self.prepare_time(t)
+        adjacency = self._predict_adjacency(q, k, t)
+        community = component_from_adjacency(adjacency, q, k)
+        return CommunityResult.from_edges(
+            community,
+            ((u, v) for u in community for v in adjacency[u] if u < v),
+        )
 
 
 def main():

@@ -188,6 +188,12 @@ class PrismSnapshotPredictor:
     def prepare_time(self, t):
         if not self.fit_end_t <= t < len(self.snapshots) - 1:
             raise ValueError("t must be at least fitted time and before final snapshot")
+        self.initialize_time(t)
+
+    def initialize_time(self, t):
+        """Replay a prefix for initialization; scoring still requires fit_end_t."""
+        if not 0 <= t < len(self.snapshots) - 1:
+            raise ValueError("invalid history initialization time")
         if t < self.history.prepared_t:
             raise ValueError("cannot rewind prepared history")
         with torch.no_grad():

@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import tempfile
 import time
 import warnings
 from collections import defaultdict
@@ -27,6 +28,7 @@ from datasets.coreness_prediction_builder import (
 from datasets.dataset_builder import load_time_slice_manifest
 from datasets.indexed_slices import logical_slice_identity
 from datasets.snapshot_store import open_snapshot_store, SnapshotStore
+from community.metrics import induced_edge_metrics
 from methods.hybrid_coreness import (
     LayeredCommunityResult,
     layered_threshold_bfs,
@@ -42,7 +44,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SLICES = ROOT / "data/mooc/time_slices/step_43200_window_86400"
 DEFAULT_BATCH_SIZE = 512
 EVALUATION_KS = (3, 4, 5, 6, 7)
-STATE_CACHE_VERSION = 1
+STATE_CACHE_VERSION = 2
 TIMING_SCHEMA = {
     "cross_query_cache": True,
     "cross_query_coreness_cache": True,
@@ -124,6 +126,7 @@ class HybridCommunityPredictor:
             # model weights do not depend on that internal approximation width.
             internal_top_k=self.feature_config["top_l"],
             min_score=self.feature_config["min_probability"],
+            retain_history=True,
         )
         self.tcs_index = TCSStreamingIndex(
             snapshots, kmax=self.model.kmax
@@ -195,7 +198,7 @@ class HybridCommunityPredictor:
     def _default_state_cache_path(self, t):
         if self.state_cache_dir is None:
             raise RuntimeError("state caching is disabled")
-        return self.state_cache_dir / "hybrid_state_t{:06d}.npz".format(t)
+        return self.state_cache_dir / f"hybrid_state_t{t:06d}_v{STATE_CACHE_VERSION}.npz"
 
     @staticmethod
     def _adjacency_arrays(adjacency):
@@ -220,7 +223,7 @@ class HybridCommunityPredictor:
         return nodes, offsets, neighbors
 
     def save_state_cache(self, t=None, output_path=None):
-        """Persist the causal streaming state without materialized features."""
+        """Persist the streaming state and its archived Top-L rows."""
         if t is None:
             t = self._current_time
         if t != self._current_time or t < 0:
@@ -260,9 +263,13 @@ class HybridCommunityPredictor:
             )
             sparse_times = np.empty(0, dtype=np.int32)
 
-        temporary_path = output_path.with_name(output_path.name + ".tmp")
+        temporary_path = None
         try:
-            with temporary_path.open("wb") as cache_file:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=output_path.parent, prefix=output_path.name + ".",
+                suffix=".tmp", delete=False,
+            ) as cache_file:
+                temporary_path = Path(cache_file.name)
                 np.savez(
                     cache_file,
                     metadata=np.asarray(json.dumps(
@@ -284,10 +291,12 @@ class HybridCommunityPredictor:
                     tcs_sparse_nodes=sparse_nodes,
                     tcs_sparse_penalties=sparse_penalties,
                     tcs_sparse_times=sparse_times,
+                    **self.t_ppr_index.history_cache_arrays(),
                 )
             temporary_path.replace(output_path)
         except BaseException:
-            temporary_path.unlink(missing_ok=True)
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
             raise
         return output_path
 
@@ -305,6 +314,7 @@ class HybridCommunityPredictor:
             if not self._cache_metadata_matches(metadata, cache_time):
                 raise ValueError("Hybrid state cache is incompatible")
 
+            self.t_ppr_index.restore_history_cache(cached, cache_time)
             adjacency_nodes = cached["adjacency_nodes"]
             adjacency_offsets = cached["adjacency_offsets"]
             adjacency_neighbors = cached["adjacency_neighbors"]
@@ -475,12 +485,20 @@ class HybridCommunityPredictor:
             context.edge_neighbor_scores.update(
                 self.t_ppr_index.top_neighbor_scores(missing)
             )
+
+        def historical_scores(node, time):
+            if time == t:
+                return context.edge_neighbor_scores[node]
+            return self.t_ppr_index.top_neighbor_scores([node], time=time)[node]
+
         return generate_predicted_edges(
             selected,
             context.coreness_cache,
-            None,
+            self.t_ppr_index.top_neighbors,
             k,
             scores_for_node=context.edge_neighbor_scores.__getitem__,
+            query_time=t,
+            historical_scores=historical_scores,
         )
 
     def predict(self, q, k, t, context=None):
@@ -628,21 +646,8 @@ def _query(args):
 
 
 def _edge_prediction_metrics(predicted_edges, target_snapshot, true_community):
-    """Compare final generated edges with the target community's induced edges."""
-    community = set(true_community)
-    truth = {
-        (min(u, v), max(u, v))
-        for u, v, *_ in target_snapshot["edge_list"]
-        if u != v and u in community and v in community
-    }
-    prediction = {
-        (min(u, v), max(u, v))
-        for u, v in predicted_edges if u != v
-    }
-    return {
-        f"edge_{name}": value
-        for name, value in set_metrics(prediction, truth).items()
-    }
+    """Compare generated edges with target edges induced by the true community."""
+    return induced_edge_metrics(predicted_edges, target_snapshot, true_community)
 
 
 def _aggregate(rows):

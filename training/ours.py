@@ -3,6 +3,7 @@
 
 import argparse
 
+from methods.h_index_representation import DEFAULT_STRUCTURE_ORDER, MAX_STRUCTURE_ORDER
 from training.ours_training import train
 
 
@@ -20,7 +21,10 @@ def build_parser():
     parser.add_argument("--max-nodes-per-time", type=int, default=2000)
     parser.add_argument("--top-l", type=int, default=20)
     parser.add_argument("--t-ppr-internal-top-k", type=int, default=20)
-    parser.add_argument("--order", type=int, default=4)
+    parser.add_argument("--order", type=int, choices=range(1, MAX_STRUCTURE_ORDER + 1),
+                        default=DEFAULT_STRUCTURE_ORDER)
+    parser.add_argument("--fresh-features", action="store_true",
+                        help="recompute structural distributions and split features in memory")
     parser.add_argument("--t-ppr-alpha", type=float, default=0.3)
     parser.add_argument("--t-ppr-beta", type=float, default=0.5)
     parser.add_argument("--min-probability", type=float, default=1e-8)

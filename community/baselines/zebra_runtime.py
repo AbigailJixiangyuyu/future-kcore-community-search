@@ -68,7 +68,7 @@ class TimedZebraSession:
             "state_cache_save_s": cache_save_s,
         }
 
-    def query(self, q, k, t):
+    def query(self, q, k, t, *, candidate_only=False):
         if t != self.t:
             raise ValueError("prepare the requested time before querying")
         predictor = self.predictor
@@ -85,6 +85,8 @@ class TimedZebraSession:
             graph = predictor._decode_graph(nodes, embeddings, t)
         else:
             graph = PredictedGraph(nodes, sparse.csr_matrix((0, 0), dtype=np.bool_))
+        if candidate_only:
+            return graph
         graph_end = self.now()
         community = graph.community(candidate, q, k)
         ended = self.now()
@@ -460,3 +462,40 @@ class ZebraCommunityPredictor:
         candidate = self.candidate(q, k, t)
         graph = self.predict_graph(candidate, t)
         return graph.community(candidate, q, k)
+
+
+class ZebraSnapshotLinks:
+    """Score arbitrary observed-node pairs using Zebra's undirected decoder."""
+
+    def __init__(self, zebra, data_dir, snapshot_count):
+        self.zebra = zebra
+        self.nodes = ZebraCommunityPredictor._load_node_mapping(data_dir / "node_mapping.csv")
+        self.times = ZebraCommunityPredictor._load_snapshot_mapping(data_dir / "snapshot_mapping.csv")
+        if self.times != {t: t + 1 for t in range(snapshot_count)}:
+            raise ValueError("Zebra snapshot mapping does not match the slice sequence")
+        self.last_interaction = zebra.max_timestamp
+        self.t = None
+
+    def prepare_time(self, t):
+        # The snapshot mapping can extend past the final nonempty interaction time.
+        self.zebra.replay_until(min(self.times[t], self.last_interaction))
+        self.t = t
+
+    def pair_scorer(self, nodes, t):
+        if t != self.t:
+            raise ValueError("prepare_time(t) before scoring target t+1")
+        mapped = np.fromiter((self.nodes[int(node)] for node in nodes),
+                             dtype=np.int32, count=len(nodes))
+        embeddings = self.zebra.encode_nodes(mapped, self.times[t + 1])
+        decoder = _build_projected_decoder(self.zebra, embeddings)
+
+        def score(pairs):
+            indices = torch.as_tensor(pairs, dtype=torch.long, device=self.zebra.device)
+            left, right = indices[:, 0], indices[:, 1]
+            if decoder is not None:
+                return decoder.score(left, right).cpu().numpy()
+            return self.zebra.score_undirected_embeddings(
+                embeddings[left], embeddings[right],
+            ).cpu().numpy()
+
+        return score

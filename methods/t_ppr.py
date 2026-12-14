@@ -7,7 +7,8 @@ interaction at index ``t``. Walks always move to a strictly older snapshot,
 which keeps the temporal transition graph acyclic and prevents future leakage.
 """
 
-from bisect import bisect_left
+from array import array
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ import numpy as np
 from numba import njit, prange
 
 from methods.h_index_representation import (
+    MAX_STRUCTURE_ORDER,
     cached_structure_representation,
     structure_representation,
 )
@@ -188,11 +190,84 @@ def _update_source_rows(
         output_lengths[source_position] = ranked_length
 
 
+class _TopLHistory:
+    """Store Top-L versions for active rows only, grouped by snapshot."""
+
+    def __init__(self, top_l):
+        self.top_l = top_l
+        self.batches = {}
+        self.row_times = {}
+
+    def record(self, time, rows, nodes, times, scores, lengths):
+        if nodes.shape[1] != self.top_l:
+            # Drop the extra internal states when the update width exceeds L.
+            nodes = nodes[:, :self.top_l].copy()
+            times = times[:, :self.top_l].copy()
+            scores = scores[:, :self.top_l].copy()
+            lengths = np.minimum(lengths, self.top_l)
+        self.batches[time] = (rows, nodes, times, scores, lengths)
+        for row in rows:
+            row = int(row)
+            updates = self.row_times.get(row)
+            if updates is None:
+                updates = self.row_times[row] = array("i")
+            updates.append(time)
+
+    def row_at(self, row, time, limit):
+        updates = self.row_times.get(row)
+        position = bisect_right(updates, time) if updates is not None else 0
+        if position == 0:
+            return None
+        rows, nodes, times, scores, lengths = self.batches[updates[position - 1]]
+        position = int(np.searchsorted(rows, row))
+        length = min(int(lengths[position]), limit)
+        return nodes[position, :length], times[position, :length], scores[position, :length]
+
+    def cache_arrays(self):
+        arrays = {"t_ppr_history_snapshots": np.fromiter(self.batches, dtype=np.int32)}
+        for time, batch in self.batches.items():
+            for name, values in zip(("rows", "nodes", "times", "scores", "lengths"), batch):
+                arrays[f"t_ppr_history_{time}_{name}"] = values
+        return arrays
+
+    @classmethod
+    def from_cache(cls, cached, top_l, node_count, cache_time):
+        history = cls(top_l)
+        snapshots = cached["t_ppr_history_snapshots"]
+        if (
+            snapshots.ndim != 1 or snapshots.dtype != np.int32
+            or np.any(snapshots < 0) or np.any(snapshots > cache_time)
+            or np.any(snapshots[1:] <= snapshots[:-1])
+        ):
+            raise ValueError("invalid T-PPR history snapshot index")
+        for time in snapshots:
+            batch = tuple(
+                cached[f"t_ppr_history_{time}_{name}"]
+                for name in ("rows", "nodes", "times", "scores", "lengths")
+            )
+            rows, nodes, times, scores, lengths = batch
+            if rows.ndim != 1 or rows.dtype != np.int64 or not len(rows):
+                raise ValueError("invalid T-PPR history row index")
+            shape = (len(rows), top_l)
+            if (
+                rows[0] < 0 or rows[-1] >= node_count
+                or np.any(rows[1:] <= rows[:-1])
+                or nodes.shape != shape or nodes.dtype != np.int64
+                or times.shape != shape or times.dtype != np.int32
+                or scores.shape != shape or scores.dtype != np.float32
+                or lengths.shape != rows.shape or lengths.dtype != np.int32
+                or np.any(lengths < 0) or np.any(lengths > top_l)
+            ):
+                raise ValueError("invalid T-PPR history rows")
+            history.record(int(time), *batch)
+        return history
+
+
 class TemporalPPRStreamingIndex:
     """Maintain approximate T-PPR state while advancing through snapshots."""
 
     def __init__(self, temporal_ppr, top_l=20, internal_top_k=20,
-                 min_score=0.0):
+                 min_score=0.0, *, retain_history=False):
         if not isinstance(top_l, int) or top_l <= 0:
             raise ValueError("top_l must be a positive integer")
         if not isinstance(internal_top_k, int) or internal_top_k <= 0:
@@ -216,6 +291,7 @@ class TemporalPPRStreamingIndex:
         self._state_scores = np.zeros(shape, dtype=np.float32)
         self._state_lengths = np.zeros(len(self._nodes), dtype=np.int32)
         self._norms = np.zeros(len(self._nodes), dtype=np.float32)
+        self._history = _TopLHistory(top_l) if retain_history else None
 
     def _rows_for_nodes(self, nodes):
         """Map graph node IDs to rows in the fixed-width state arrays."""
@@ -289,6 +365,11 @@ class TemporalPPRStreamingIndex:
         self._state_scores[active_rows] = output_scores
         self._state_lengths[active_rows] = output_lengths
         self._norms[active_rows] = output_norms
+        if self._history is not None:
+            self._history.record(
+                snapshot_time, active_rows, output_nodes, output_times,
+                output_scores, output_lengths,
+            )
 
     def advance_to(self, time):
         """Advance the index to ``time`` without reading future snapshots."""
@@ -362,18 +443,54 @@ class TemporalPPRStreamingIndex:
             result[key][invalid] = 0
         return result
 
-    def top_neighbor_scores(self, nodes, top_l=None):
+    def _read_time(self, time, limit):
+        if self.current_time < 0:
+            raise RuntimeError("advance_to must be called before querying")
+        if time is None:
+            return self.current_time
+        if not isinstance(time, int):
+            raise TypeError("time must be an integer snapshot index")
+        if not 0 <= time <= self.current_time:
+            raise IndexError("time must identify a processed snapshot")
+        if time < self.current_time:
+            if self._history is None:
+                raise ValueError("historical Top-L retention is disabled")
+            if limit > self.top_l:
+                raise ValueError("historical rows contain at most top_l records")
+        return time
+
+    def _record_arrays(self, row, time, limit):
+        if time < self.current_time:
+            return self._history.row_at(row, time, limit)
+        length = min(int(self._state_lengths[row]), limit)
+        return (
+            self._state_nodes[row, :length],
+            self._state_times[row, :length],
+            self._state_scores[row, :length],
+        )
+
+    def history_cache_arrays(self):
+        """Return the arrays needed to persist all retained Top-L versions."""
+        return self._history.cache_arrays()
+
+    def restore_history_cache(self, cached, cache_time):
+        """Restore retained Top-L versions from a streaming state checkpoint."""
+        self._history = _TopLHistory.from_cache(
+            cached, self.top_l, len(self._nodes), cache_time,
+        )
+
+    def top_neighbor_scores(self, nodes, top_l=None, *, time=None):
         """Merge raw Top-L scores by vertex, without objects or normalization.
 
         The caller owns the returned dictionaries. Record-order addition and
         zero-total handling match top_neighbors exactly. No query-set filtering
         is applied, so a time-local caller may reuse rows across queries.
+        An explicit earlier time reads the archived row as of that snapshot.
         """
         limit = self.top_l if top_l is None else top_l
         if not isinstance(limit, int) or not 0 < limit <= self.internal_top_k:
             raise ValueError("top_l must be positive and at most internal_top_k")
-        if self.current_time < 0:
-            raise RuntimeError("advance_to must be called before querying")
+        time = self._read_time(time, limit)
         nodes = np.asarray(nodes, dtype=np.int64)
         if nodes.ndim != 1:
             raise ValueError("nodes must be a one-dimensional array")
@@ -384,41 +501,42 @@ class TemporalPPRStreamingIndex:
             scores = result[node] = {}
             if row >= len(self._nodes) or self._nodes[row] != node:
                 continue
-            length = min(int(self._state_lengths[row]), limit)
-            raw_scores = self._state_scores[row, :length]
-            if not length or float(raw_scores.sum()) == 0.0:
+            records = self._record_arrays(row, time, limit)
+            if records is None:
                 continue
-            for candidate, score in zip(self._state_nodes[row, :length], raw_scores):
+            candidates, _, raw_scores = records
+            if not len(raw_scores) or float(raw_scores.sum()) == 0.0:
+                continue
+            for candidate, score in zip(candidates, raw_scores):
                 candidate = int(candidate)
                 scores[candidate] = scores.get(candidate, 0.0) + float(score)
         return result
 
-    def top_neighbors(self, node, top_l=None):
-        """Read up to Top-L stored influences without changing maintained state."""
+    def top_neighbors(self, node, top_l=None, *, time=None):
+        """Read the current Top-L or an archived Top-L as of `time`."""
         limit = self.top_l if top_l is None else top_l
         if not isinstance(limit, int) or not 0 < limit <= self.internal_top_k:
             raise ValueError("top_l must be positive and at most internal_top_k")
-        if self.current_time < 0:
-            raise RuntimeError("advance_to must be called before querying")
+        time = self._read_time(time, limit)
         node = int(node)
         row = int(np.searchsorted(self._nodes, node))
         if row >= len(self._nodes) or self._nodes[row] != node:
             return ()
-        length = min(int(self._state_lengths[row]), limit)
-        if not length:
+        records = self._record_arrays(row, time, limit)
+        if records is None:
             return ()
-        scores = self._state_scores[row, :length]
+        nodes, times, scores = records
         selected_total = scores.sum(dtype=np.float32)
         if selected_total == 0.0:
             return ()
         return tuple(
             TemporalInfluence(
-                node=int(self._state_nodes[row, position]),
-                time=int(self._state_times[row, position]),
-                score=float(scores[position]),
-                weight=float(scores[position] / selected_total),
+                node=int(node),
+                time=int(arrival_time),
+                score=float(score),
+                weight=float(score / selected_total),
             )
-            for position in range(length)
+            for node, arrival_time, score in zip(nodes, times, scores)
         )
 
 
@@ -676,20 +794,22 @@ class TemporalPPR:
             for node in normalized_queries.get(time, ()):
                 yield node, time, index.top_neighbors(node)
 
-    def streaming_index(self, top_l=20, internal_top_k=20, min_score=0.0):
-        """Return a reusable causal index that can advance through time."""
+    def streaming_index(self, top_l=20, internal_top_k=20, min_score=0.0,
+                        *, retain_history=False):
+        """Return a causal index with optional retention of historical Top-L."""
         return TemporalPPRStreamingIndex(
             self,
             top_l=top_l,
             internal_top_k=internal_top_k,
             min_score=min_score,
+            retain_history=retain_history,
         )
 
     def structure_feature(self, node, time, order, cmax):
         """Read precomputed distributions; retain legacy/custom-input support."""
         if (
             isinstance(time, int) and 0 <= time < len(self.snapshots)
-            and isinstance(order, int) and 1 <= order <= 4
+            and isinstance(order, int) and 1 <= order <= MAX_STRUCTURE_ORDER
             and isinstance(cmax, int) and cmax >= 0
         ):
             cached = cached_structure_representation(

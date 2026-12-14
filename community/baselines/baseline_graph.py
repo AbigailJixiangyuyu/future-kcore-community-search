@@ -86,6 +86,25 @@ class PredictedGraph:
     def edge_count(self):
         return int(self.adjacency.nnz // 2)
 
+    def iter_edges(self):
+        pointers, indices = self.adjacency.indptr, self.adjacency.indices
+        for i, u in enumerate(self.nodes):
+            for j in indices[pointers[i]:pointers[i + 1]]:
+                v = self.nodes[j]
+                if u < v:
+                    yield int(u), int(v)
+
+    def induced_edges(self, community):
+        """Materialize only predicted edges inside the returned community."""
+        nodes = np.asarray(sorted(community), dtype=np.int64)
+        positions = [self.node_positions[int(node)] for node in nodes]
+        edges = sparse.triu(
+            self.adjacency[positions][:, positions], k=1, format="coo"
+        )
+        return frozenset(
+            (int(nodes[u]), int(nodes[v])) for u, v in zip(edges.row, edges.col)
+        )
+
     def community(self, candidate_nodes, q, k):
         """Return q's connected component in the induced predicted k-core."""
         candidate_nodes = sorted(set(candidate_nodes))

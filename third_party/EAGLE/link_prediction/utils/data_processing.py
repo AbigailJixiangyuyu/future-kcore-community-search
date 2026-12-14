@@ -66,7 +66,7 @@ def compute_time_statistics(sources, destinations, timestamps):
 
 # transductive setting
 def get_data_transductive(dataset_name, use_validation=False, data_path=None,
-                         split_times=None):
+                         split_times=None, train_only=False):
     used_datasets = ["Contacts", "lastfm", "wikipedia", "reddit", "superuser", "askubuntu", "wikitalk"]
     other_datasets = [
         "mooc",
@@ -138,7 +138,7 @@ def get_data_transductive(dataset_name, use_validation=False, data_path=None,
         if use_validation
         else test_mask
     )
-    if not all(mask.any() for mask in (train_mask, val_mask, test_mask)):
+    if not train_mask.any() or not val_mask.any() or (not train_only and not test_mask.any()):
         raise ValueError("Timestamp quantiles produced an empty train/validation/test split.")
 
     full_data = Data(sources, destinations, timestamps, edge_idxs, labels)

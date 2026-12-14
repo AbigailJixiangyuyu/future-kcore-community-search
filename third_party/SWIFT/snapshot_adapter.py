@@ -194,6 +194,12 @@ class SnapshotPredictor:
     def prepare_time(self, t):
         if not self.fit_end_t <= t < len(self.snapshots) - 1:
             raise ValueError("t must be at or after the fitted prefix and before final snapshot")
+        self.initialize_time(t)
+
+    def initialize_time(self, t):
+        """Observe an initialization prefix without enabling scoring before fit_end_t."""
+        if not 0 <= t < len(self.snapshots) - 1:
+            raise ValueError("invalid history initialization time")
         if t < self.engine.history.t:
             raise ValueError("history cannot be rewound; create a new predictor")
         for i in range(self.engine.history.t + 1, t + 1):

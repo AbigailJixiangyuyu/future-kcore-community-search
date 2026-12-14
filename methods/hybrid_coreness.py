@@ -8,6 +8,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from methods.h_index_representation import DEFAULT_STRUCTURE_ORDER, MAX_STRUCTURE_ORDER
+
 
 def cumulative_ordinal_targets(labels, kmax):
     """Encode integer coreness labels as ``coreness >= k`` targets."""
@@ -139,7 +141,7 @@ class HybridCorenessPredictor(nn.Module):
         self,
         kmax,
         hmax=None,
-        order=4,
+        order=DEFAULT_STRUCTURE_ORDER,
         time_dim=16,
         structure_hidden=64,
         temporal_hidden=64,
@@ -158,8 +160,8 @@ class HybridCorenessPredictor(nn.Module):
             hmax = kmax
         if hmax < 0:
             raise ValueError("hmax must be non-negative")
-        if not 1 <= order <= 4:
-            raise ValueError("order must be in [1, 4]")
+        if not 1 <= order <= MAX_STRUCTURE_ORDER:
+            raise ValueError(f"order must be in [1, {MAX_STRUCTURE_ORDER}]")
         if core_dim <= 0 or core_lookback <= 0 or bucket_dim <= 0:
             raise ValueError("embedding dimensions and lookback must be positive")
         if structure_hidden % attention_heads:

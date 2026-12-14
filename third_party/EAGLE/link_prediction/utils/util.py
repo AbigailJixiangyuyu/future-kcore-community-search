@@ -151,21 +151,29 @@ class NegEdgeSampler:
         batch_size = len(batch_destinations)
 
         batch_destinations = torch.tensor(batch_destinations, dtype=torch.long, device=self.device)
-        if not (batch_destinations.unsqueeze(1) == self.unique_destinations).any(dim=1).all():
+        pool_size = len(self.unique_destinations)
+        positive_indices = torch.searchsorted(self.unique_destinations, batch_destinations)
+        bounded_indices = positive_indices.clamp(max=pool_size - 1)
+        if not ((positive_indices < pool_size) &
+                (self.unique_destinations[bounded_indices] == batch_destinations)).all():
             raise ValueError("Each positive destination must belong to the sampling pool.")
 
-        all_choices = self.unique_destinations.unsqueeze(0).expand(batch_size, -1)
+        # Rejection sampling is uniform without replacement and allocates only
+        # batch_size x num_neg, independent of the size of the destination pool.
+        indices = torch.empty((batch_size, self.num_neg), dtype=torch.long, device=self.device)
+        for column in range(self.num_neg):
+            candidates = torch.randint(pool_size - 1, (batch_size,), device=self.device)
+            if column:
+                duplicates = (indices[:, :column] == candidates[:, None]).any(dim=1)
+                while duplicates.any():
+                    candidates[duplicates] = torch.randint(
+                        pool_size - 1, (int(duplicates.sum().item()),), device=self.device
+                    )
+                    duplicates = (indices[:, :column] == candidates[:, None]).any(dim=1)
+            indices[:, column] = candidates
 
-        mask = (all_choices != batch_destinations.unsqueeze(1))
-
-        all_choices = all_choices[mask].view(batch_size, -1) # [batch_size, len(self.unique_destinations)-1]
-
-        random_scores = torch.rand_like(all_choices, dtype=torch.float, device=self.device)
-        _, topk_indices = torch.topk(random_scores, self.num_neg, dim=1)
-
-        batch_neg_samples = torch.gather(all_choices, 1, topk_indices)
-
-        return batch_neg_samples
+        indices += (indices >= positive_indices[:, None]).long()
+        return self.unique_destinations[indices]
 
 
 nb_tppr_dict2 = nb.typed.Dict.empty(

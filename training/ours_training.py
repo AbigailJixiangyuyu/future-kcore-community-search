@@ -90,7 +90,8 @@ def train(args):
         alpha=args.t_ppr_alpha,
         beta=args.t_ppr_beta,
     )
-    cache_dir = slices_dir / "model_cache" / "features"
+    cache_dir = (None if getattr(args, "fresh_features", False)
+                 else slices_dir / "model_cache" / "features")
     arrays, structure_table = _load_or_prepare_features(
         cache_dir,
         samples,
