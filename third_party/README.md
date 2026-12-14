@@ -10,10 +10,10 @@ layout except for the TGN and DyGFormer import adjustments described below.
 | --- | --- | --- |
 | TGAT | `TGAT/module.py` (`TGAN`) | Unmodified author model; snapshot adapter in `methods/tgat.py` |
 | TGN | `TGN/{model,modules,utils}` (`TGN`) | Package-relative imports only; snapshot adapter in `methods/tgn.py` |
-| GraphMixer | `GraphMixer/model.py` (`Mixer_per_node`) | Standalone author model, sparse one-hop inputs and equivalent pairwise decoder in `methods/graphmixer.py` |
-| DyGFormer | `DyGFormer/models/{DyGFormer,modules}.py` | Relative import and project sampler; joint pair adapter in `methods/dygformer.py` |
-| EAGLE-Hybrid | EAGLE Time and `tppr_node_finder` | `paper_hybrid`: Eq. (11) in snapshot units, no global recency normalization |
-| TFWaveFormer | `TFWaveFormer/models/{TFWaveFormer,modules}.py` and `snapshot_inference.py` | Snapshot training and inference |
+| GraphMixer (GMixer) | `GraphMixer/model.py` (`Mixer_per_node`) | Standalone author model, sparse one-hop inputs and equivalent pairwise decoder in `methods/graphmixer.py` |
+| DyGFormer (DyG) | `DyGFormer/models/{DyGFormer,modules}.py` | Relative import and project sampler; joint pair adapter in `methods/dygformer.py` |
+| EAGLE | EAGLE Time and `tppr_node_finder` | `paper_hybrid`: Eq. (11) in snapshot units, no global recency normalization |
+| TFWaveFormer (TFWave) | `TFWaveFormer/models/{TFWaveFormer,modules}.py` and `snapshot_inference.py` | Snapshot training and inference |
 
 TGAT: `StatsDLMathsRecomSys/Inductive-representation-learning-on-temporal-graphs`
 at `66b2ccdd6d466f342900d8837c21224a49eda7e5`. The upstream archive has no
@@ -31,7 +31,7 @@ is 256/8 for MOOC, 64/2 for Reddit, 512/16 for LastFM, 32/1 otherwise.
 Batch by endpoint patch counts and vectorize only dictionary counting, not
 the learned co-occurrence encoder. Do not use DyGLib's GraphMixer.
 
-EAGLE-Hybrid keeps alpha 0.9, beta 0.8, structure top-k 100, time top-k 15,
+EAGLE keeps alpha 0.9, beta 0.8, structure top-k 100, time top-k 15,
 100 channels and one layer. Missing time intervals use the largest observed
 interval in the current top-k histories. The weight is the sum of both
 endpoints' exp(-mean interval), scaled by validation-selected lambda.

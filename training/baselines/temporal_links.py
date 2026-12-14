@@ -11,7 +11,7 @@ from torch.nn.functional import binary_cross_entropy_with_logits
 from datasets.baseline_split import CURRENT_SPLIT, training_boundaries
 from datasets.dataset_builder import build_snapshots
 from methods.temporal_links import SnapshotLinks, canonical_edges
-from methods.baseline_names import AUTHOR_MODELS
+from methods.baseline_names import AUTHOR_MODELS, DISPLAY_NAMES
 
 
 def examples(edges, ids, rng):
@@ -71,7 +71,7 @@ def run_epoch(link, optimizer, train_end, fit_end, batch_size, seed, epoch):
         with torch.set_grad_enabled(t < train_end):
             link.observe(edges)
         if t == train_end or t == fit_end or (t + 1) % 10 == 0:
-            print(f"{link.method} epoch={epoch} phase={phase} snapshot={t}/{fit_end} "
+            print(f"{DISPLAY_NAMES[link.method]} epoch={epoch} phase={phase} snapshot={t}/{fit_end} "
                   f"examples={counts[phase]}", flush=True)
     if not all(counts.values()):
         raise ValueError("need known-node links and nonedges in both training and validation")
@@ -92,7 +92,7 @@ def train(method, snapshots, output, *, device, epochs=50, batch_size=128, seed=
     best, best_epoch = float("inf"), 0
     for epoch in range(1, epochs + 1):
         loss = run_epoch(link, optimizer, train_end, fit_end, batch_size, seed, epoch)
-        print(method, epoch, loss, flush=True)
+        print(DISPLAY_NAMES[method], epoch, loss, flush=True)
         if not all(np.isfinite(value) for value in loss.values()):
             raise ValueError("non-finite loss")
         if loss["val"] < best:

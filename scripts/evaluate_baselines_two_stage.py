@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
 from scripts import evaluate_communities as evaluator, full_graph_edge_f1
 from scripts.evaluate_communities_batch import _run_evaluation
 from scripts.evaluation_timeout import FINALIZE_GRACE_SECONDS
-from methods.baseline_names import FORMAL
+from methods.baseline_names import DISPLAY_NAMES, FORMAL
 
 
 PROTOCOL = "two_stage_validation_f1_v2"
@@ -226,6 +226,7 @@ def _persist(output, state):
     for job in state["jobs"]:
         sweep, community = job["sweep"], job["community"]
         common = dict(dataset=job["dataset"], method=job["method"],
+                      display_name=DISPLAY_NAMES[job["method"]],
                       sweep_status=sweep["status"], completed_snapshots=sweep.get("completed"),
                       planned_snapshots=job["planned_snapshots"])
         thresholds.append({**common, "threshold": job.get("selected_threshold"),
@@ -301,7 +302,7 @@ def _run(output, state):
                 if job[stage]["status"] != "pending":
                     continue
                 label = "[{}/{}] {} x {} {}".format(
-                    index, len(jobs), job["dataset"], job["method"], stage)
+                    index, len(jobs), job["dataset"], DISPLAY_NAMES[job["method"]], stage)
                 print(label + " started", flush=True)
                 _evaluate(output, state, job, stage)
                 if stage == "sweep":

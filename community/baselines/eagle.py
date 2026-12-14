@@ -1,4 +1,4 @@
-"""EAGLE-Hybrid next-snapshot community queries."""
+"""EAGLE next-snapshot community queries."""
 
 from collections import defaultdict
 
