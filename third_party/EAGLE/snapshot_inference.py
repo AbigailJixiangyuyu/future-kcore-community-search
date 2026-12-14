@@ -55,7 +55,7 @@ class SnapshotInferenceConfig:
 
     def __post_init__(self):
         if self.branch != "paper_hybrid":
-            raise ValueError("expected EAGLE-Hybrid configuration")
+            raise ValueError("expected EAGLE configuration with paper_hybrid scoring")
         for name in ("structure_topk", "time_channels", "num_layers"):
             _integer(getattr(self, name), name, 1)
         _integer(self.time_topk, "time_topk", 2)

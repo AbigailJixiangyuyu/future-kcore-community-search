@@ -1,4 +1,4 @@
-"""Prepare the Time component of EAGLE-Hybrid on train/validation events."""
+"""Prepare the Time component of EAGLE on train/validation events."""
 
 import csv
 from datetime import datetime

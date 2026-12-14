@@ -10,6 +10,7 @@ import random
 import time
 import traceback
 
+from methods.baseline_names import DISPLAY_NAMES
 from scripts.evaluation_timeout import (
     EvaluationInterrupted, EvaluationTimedOut, evaluation_deadline,
 )
@@ -176,7 +177,7 @@ def run(job, output, *, device, timeout_seconds, write_json):
             torch.set_num_threads(job["threads"])
             persist()
             print("{} x {}: {} reference queries, checkpoint={}".format(
-                job["dataset"], job["method"], len(queries), job["checkpoint"]), flush=True)
+                job["dataset"], DISPLAY_NAMES[job["method"]], len(queries), job["checkpoint"]), flush=True)
             predictor = build_predictor(job, device=device, threshold=job["threshold"],
                                         batch_size=job["inference_batch_size"])
             summary["phase"] = "initializing_history"

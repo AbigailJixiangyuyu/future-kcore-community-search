@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
 # Reuse the prepared dataset locations, not inferred or rebuilt time windows.
 from scripts.baseline_training_batch import DATASETS, FORMAL_DATASETS
 from datasets.baseline_split import CURRENT_SPLIT
-from methods.baseline_names import FORMAL
+from methods.baseline_names import DISPLAY_NAMES, FORMAL
 from scripts.evaluation_timeout import (
     EVALUATION_TIMEOUT_SECONDS, EvaluationInterrupted, EvaluationTimedOut, evaluation_deadline,
 )
@@ -237,7 +237,7 @@ def run_evaluation(args, *, spec=None):
             summary.update(training_time_metrics({**summary, **spec}))
             if spec["checkpoint"] is None:
                 summary.update(status="missing_model", reason="no existing checkpoint found")
-                print("No model: {} x {}".format(args.dataset, args.method), flush=True)
+                print("No model: {} x {}".format(args.dataset, DISPLAY_NAMES[args.method]), flush=True)
                 return 0
             if args.method != "ours":
                 summary.update(threshold=args.threshold, threshold_calibrated=spec.get("threshold_calibrated", False))
@@ -262,7 +262,7 @@ def run_evaluation(args, *, spec=None):
             summary["phase"] = "loading_model"
             persist()
             print("{} x {}: {} queries, checkpoint={}".format(
-                args.dataset, args.method, len(samples), spec["checkpoint"]), flush=True)
+                args.dataset, DISPLAY_NAMES[args.method], len(samples), spec["checkpoint"]), flush=True)
             load_started = time.perf_counter()
             predictor = build_predictor(spec, device=device, threshold=args.threshold,
                                         batch_size=args.batch_size)

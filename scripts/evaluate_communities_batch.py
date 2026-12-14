@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from methods.baseline_names import DISPLAY_NAMES
 from scripts import candidate_edge_f1, evaluate_communities as evaluator
 from scripts import full_graph_edge_f1
 from scripts.evaluation_timeout import EVALUATION_TIMEOUT_SECONDS, wait_for_evaluation
@@ -276,11 +277,12 @@ def run_batch(args, jobs):
     interrupted = False
     index = 0
     for job in jobs:
+        name = DISPLAY_NAMES[job["method"]]
         if job.get("reused"):
-            print("reuse: {} x {} ({})".format(job["dataset"], job["method"], job["status"]), flush=True)
+            print("reuse: {} x {} ({})".format(job["dataset"], name, job["status"]), flush=True)
             continue
         if job["status"] in ("skipped_missing_model", "skipped_no_community_score"):
-            print("skip: {} x {} ({})".format(job["dataset"], job["method"], job["reason"]),
+            print("skip: {} x {} ({})".format(job["dataset"], name, job["reason"]),
                   flush=True)
             continue
         index += 1
@@ -293,7 +295,7 @@ def run_batch(args, jobs):
                    summary=str(summary_path), log=str(log_path), command=command)
         _save(output, state)
         print("[{}/{}] {} x {} log={}".format(
-            index, state["planned_evaluations"], job["dataset"], job["method"], log_path), flush=True)
+            index, state["planned_evaluations"], job["dataset"], name, log_path), flush=True)
         job_started = time.perf_counter()
         try:
             # Wait and clean up the process group before starting the next model.
@@ -323,7 +325,7 @@ def run_batch(args, jobs):
                        wall_s=time.perf_counter() - job_started)
             _save(output, state)
         print("{} x {}: {}{}".format(
-            job["dataset"], job["method"], job["status"],
+            job["dataset"], name, job["status"],
             " (" + job["error"] + ")" if "error" in job else ""), flush=True)
         if interrupted:
             break

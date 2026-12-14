@@ -9,8 +9,8 @@ community evaluation uses `k=3..7`.
 - **Ours:** Predict next-snapshot node coreness on demand, select a community by
   BFS over the cumulative historical graph, then generate edges among the
   selected nodes. Edge generation does not perform a final k-core decomposition.
-- **Formal baselines:** `tgat`, `tgn`, `graphmixer`, `dygformer`, `eagle_hybrid`,
-  `tfwaveformer`. Each independently scores historical candidate edges and
+- **Formal baselines:** DyGFormer (DyG), TFWaveFormer (TFWave), TGN,
+  GraphMixer (GMixer), TGAT and EAGLE. Each scores historical candidate edges and
   recovers the connected k-core containing `q`.
 
 Community entry points live in `community/`:
@@ -68,7 +68,8 @@ Each model has a separate training process, log, checkpoint and calibration.
 The Ours and baseline batch launchers enforce an eight-hour wall-time limit
 per model and dataset. Timed-out jobs are stopped before the next job starts.
 MOOC is excluded from formal training and default evaluation batches.
-Use `--methods` to restrict any command to a subset of baselines.
+Use `--methods` with the IDs `dygformer`, `tfwaveformer`, `tgn`, `graphmixer`,
+`tgat` or `eagle_hybrid` (EAGLE) to select a subset of baselines.
 
 ```bash
 python -m scripts.baseline_training_batch launch --datasets email
@@ -89,7 +90,7 @@ python -m scripts.evaluate_baselines_two_stage --datasets email \
 The smoke check uses the complete validation window, one test snapshot and
 ten community queries. Smoke checkpoints require explicit selection. See
 [model sources](third_party/README.md) for revisions. TGAT uses two attention
-layers with 20 recent neighbors per hop. TGN-attn uses one layer with 10
+layers with 20 recent neighbors per hop. TGN uses one attention layer with 10
 neighbors, GRU memory, identity messages and last-message aggregation.
 
 These are author models under this project's snapshot protocol, not reproductions
@@ -101,7 +102,7 @@ after all predictions for the snapshot and rebuilds memory at inference.
 GraphMixer uses its standalone upstream Mixer and a sparse one-hop projection
 of training-node one-hot features (unknown column for later nodes). DyGFormer
 jointly encodes both endpoints.
-EAGLE-Hybrid trains Time on a train/validation-only event export, updates T-PPR
+EAGLE trains Time on a train/validation-only event export, updates T-PPR
 on observed edges, and combines the two scores using Eq. (11).
 
 ## Train And Predict
@@ -199,7 +200,7 @@ Missing timestamps produce `null` with an explanation.
 The default device is `cuda:0` when available, otherwise CPU; `--device` can
 override it. Formal baselines require a matching
 `calibration.json` next to the checkpoint. Use `--calibrate` for a single
-model, or `--threshold` for a diagnostic override. EAGLE-Hybrid always needs
+model, or `--threshold` for a diagnostic override. EAGLE always needs
 its calibrated lambda, even with a threshold override.
 
 Use `python -m scripts.evaluate_communities email ours` for Ours evaluation.
@@ -242,15 +243,16 @@ through `fit_end_t`; test targets begin at `fit_end_t+1`. The first stage
 calibrates on identical seed-42 validation pairs, up to 1,000 per class per
 snapshot (skip snapshots without both classes). It maximizes mean snapshot
 edge F1 across distinct observed cutoffs, preferring larger cutoffs on ties.
-EAGLE-Hybrid tries lambda 0.001, 0.01, 0.1, 1, 10 and 100, preferring smaller
+EAGLE tries lambda 0.001, 0.01, 0.1, 1, 10 and 100, preferring smaller
 lambda on ties. Hybrid scores are not probabilities. Only the frozen cutoff
 is evaluated on sampled test edges and then on community queries.
 
 Each stage has a three-hour wall-time budget, including startup and shutdown.
 Incomplete validation never supplies a threshold. A timed-out community stage reports metrics over
 completed queries. The batch updates `thresholds.csv`, `comparison.csv`, and
-`summary.json` after each stage. Missing checkpoints are marked in both
-tables. Worker summaries and logs are under `<dataset>/<method>/<stage>/`.
+`summary.json` after each stage. Both CSVs include the stable `method` ID
+and its `display_name`, and mark missing checkpoints. Worker summaries and
+logs are under `<dataset>/<method>/<stage>/`.
 
 Use `--datasets` and `--methods` to run a subset. To resume into a new output
 directory, pass `--resume-from <previous-run-directory>` with the same

@@ -32,7 +32,7 @@ DATASETS = {
 # Keep historical data addressable for explicit checkpoint inspection.
 FORMAL_DATASETS = tuple(name for name in DATASETS if name != "mooc")
 DEFAULT_DATASETS = ("lastfm", "reddit", "sx-askubuntu", "sx-superuser")
-from methods.baseline_names import AUTHOR_MODELS, FORMAL
+from methods.baseline_names import AUTHOR_MODELS, DISPLAY_NAMES, FORMAL
 
 METHODS = FORMAL
 MIN_FREE_BYTES = 4 * 1024 ** 3
@@ -113,10 +113,10 @@ def worker(job_path):
         _update(job_path, status="running", pid=os.getpid(), pgid=os.getpgrp(),
                 started_at=job.get("started_at", datetime.now(timezone.utc).isoformat()))
         print("running on cuda:0: {} {} ({} bytes free)".format(
-            job["method"], job["dataset"], free), flush=True)
+            DISPLAY_NAMES[job["method"]], job["dataset"], free), flush=True)
         _train(job, job_path)
         _update(job_path, status="complete", finished_at=datetime.now(timezone.utc).isoformat())
-        print("complete: {} {}".format(job["method"], job["dataset"]), flush=True)
+        print("complete: {} {}".format(DISPLAY_NAMES[job["method"]], job["dataset"]), flush=True)
     except BaseException as error:
         traceback.print_exc()
         _update(job_path, status="failed", error="{}: {}".format(
@@ -154,12 +154,12 @@ def run_batch(batch):
                             error="training exceeded {} seconds".format(TRAINING_TIMEOUT_SECONDS),
                             returncode=process.returncode,
                             finished_at=datetime.now(timezone.utc).isoformat())
-                    print("{} {}: timed_out".format(job["method"], job["dataset"]), flush=True)
+                    print("{} {}: timed_out".format(DISPLAY_NAMES[job["method"]], job["dataset"]), flush=True)
                     continue
             if code and json.loads(Path(path).read_text())["status"] != "failed":
                 _update(path, status="failed", error="worker exited {}".format(
                     code), finished_at=datetime.now(timezone.utc).isoformat())
-            print("{} {}: {}".format(job["method"], job["dataset"], code),
+            print("{} {}: {}".format(DISPLAY_NAMES[job["method"]], job["dataset"], code),
                   flush=True)
         jobs = [json.loads(Path(path).read_text()) for path in manifest["jobs"]]
         _update(manifest_path, status="complete" if all(
@@ -248,12 +248,13 @@ def status(batch):
     manifest = json.loads((batch / "manifest.json").read_text())
     for path in manifest["jobs"]:
         job = json.loads(Path(path).read_text())
+        name = DISPLAY_NAMES[job["method"]]
         if job.get("reused_checkpoint") and job["status"] == "complete":
-            print("reused {:15} {:17} source_status={} {}".format(
-                job["method"], job["dataset"], job["source_status"], job["reused_checkpoint"]))
+            print("reused {:21} {:17} source_status={} {}".format(
+                name, job["dataset"], job["source_status"], job["reused_checkpoint"]))
             continue
-        print("{} {:15} {:17} pid={} {}".format(
-            job["status"], job["method"], job["dataset"], job.get("pid", "-"),
+        print("{} {:21} {:17} pid={} {}".format(
+            job["status"], name, job["dataset"], job.get("pid", "-"),
             job.get("error", job.get("checkpoint", ""))))
 
 
