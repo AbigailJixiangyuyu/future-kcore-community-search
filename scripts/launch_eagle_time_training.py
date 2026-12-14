@@ -35,12 +35,13 @@ DATASETS = {
 
 
 def prepare_run(name, eagle_root, output_root, epochs=100, gpu=0,
-                split_rule=LEGACY_SPLIT):
+                split_rule=LEGACY_SPLIT, hybrid=False):
     dataset, step, window = DATASETS[name]
     slices_dir = ROOT / "data" / dataset / "time_slices" / (
         "step_{}_window_{}".format(step, window)
     )
     manifest = load_time_slice_manifest(slices_dir)
+    train_end_t, fit_end_t = training_boundaries(len(manifest["slices"]), split_rule)
     output_root.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(
         prefix="{}-{}-".format(name, datetime.now().strftime("%Y%m%d_%H%M%S")),
@@ -52,6 +53,8 @@ def prepare_run(name, eagle_root, output_root, epochs=100, gpu=0,
         writer = csv.writer(handle)
         writer.writerow(("u", "v", "ts"))
         for t, info in enumerate(manifest["slices"]):
+            if hybrid and t > fit_end_t:
+                break
             if info["index"] != t:
                 raise ValueError("Snapshot indices must be consecutive from zero")
             edges = sorted({
@@ -63,12 +66,11 @@ def prepare_run(name, eagle_root, output_root, epochs=100, gpu=0,
             sources.extend(u for u, _ in edges)
             destinations.extend(v for _, v in edges)
     timestamps = np.repeat(np.arange(1, len(counts) + 1), counts)
-    train_end_t, fit_end_t = training_boundaries(len(counts), split_rule)
     val_time, test_time = train_end_t + 1, fit_end_t + 1
     masks = (timestamps <= val_time,
              (timestamps > val_time) & (timestamps <= test_time),
              timestamps > test_time)
-    if not all(mask.any() for mask in masks):
+    if not all(mask.any() for mask in (masks[:2] if hybrid else masks)):
         raise ValueError("Nonempty chronological train/validation/test splits required")
     # Match the external loader's shared-ID factorization for reproducibility.
     _, ids = pd.factorize(np.asarray(sources + destinations, dtype=np.int64), sort=False)
@@ -77,7 +79,7 @@ def prepare_run(name, eagle_root, output_root, epochs=100, gpu=0,
         writer.writerow(("original_id", "training_id"))
         writer.writerows((int(node), index) for index, node in enumerate(ids))
 
-    config = dict(branch="time", structure_topk=100, alpha=0.9, beta=0.8,
+    config = dict(branch="paper_hybrid" if hybrid else "time", structure_topk=100, alpha=0.9, beta=0.8,
                   time_topk=15, time_channels=100, num_layers=1, yita=None,
                   fit_end_t=fit_end_t)
     (run / "inference_config.json").write_text(json.dumps(config, indent=2) + "\n")
@@ -97,7 +99,7 @@ def prepare_run(name, eagle_root, output_root, epochs=100, gpu=0,
     ]
     metadata = dict(
         dataset=dataset, slices_dir=str(slices_dir), protocol="eagle_snapshot_v1",
-        snapshot_count=len(counts), snapshot_edge_counts=counts,
+        snapshot_count=len(manifest["slices"]), snapshot_edge_counts=counts,
         events=len(timestamps), nodes=len(ids),
         destination_nodes=len(set(destinations)),
         train_events=int(masks[0].sum()), val_events=int(masks[1].sum()),
@@ -105,7 +107,7 @@ def prepare_run(name, eagle_root, output_root, epochs=100, gpu=0,
         split_rule=split_rule + "; equal times stay together",
         train_end_t=train_end_t, test_start_t=fit_end_t,
         val_time=float(val_time), test_time=float(test_time), fit_end_t=fit_end_t,
-        first_test_target_t=int(timestamps[masks[2]].min()) - 1,
+        first_test_target_t=fit_end_t + 1 if hybrid else int(timestamps[masks[2]].min()) - 1,
         time_unit="snapshot_index", history_policy="strictly_before_target_snapshot",
         snapshot_events_sha256=hashlib.sha256(csv_path.read_bytes()).hexdigest(),
         source_manifest_sha256=hashlib.sha256((slices_dir / "metadata.json").read_bytes()).hexdigest(),
@@ -137,7 +139,7 @@ def launch(run, metadata):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("datasets", nargs="+", choices=sorted(DATASETS))
+    parser.add_argument("datasets", nargs="+", choices=sorted(set(DATASETS) - {"mooc"}))
     parser.add_argument("--eagle-root", type=Path, default=ROOT / "third_party" / "EAGLE")
     parser.add_argument("--output-root", type=Path)
     parser.add_argument("--epochs", type=int, default=100)

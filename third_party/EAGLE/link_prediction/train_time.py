@@ -194,7 +194,8 @@ best_model_path = f"saved_time_models/learn_time/{DATA}/{best_model_name}.pth"
 
 
 full_data, train_data, val_data, test_data, n_nodes, n_edges = get_data_transductive(
-    DATA, use_validation=True, data_path=args.data_path, split_times=args.split_times
+    DATA, use_validation=True, data_path=args.data_path, split_times=args.split_times,
+    train_only=args.train_only
 )
 n_train = train_data.n_interactions
 n_val = val_data.n_interactions

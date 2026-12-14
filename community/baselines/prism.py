@@ -11,6 +11,7 @@ from datasets.baseline_eval import (evaluation_start_t, load_test_samples,
                                     non_empty_samples, query_set_sha256)
 from methods.prism import load_predictor
 from community.baselines.baseline_graph import historical_community_union
+from community.result import CommunityResult
 
 
 def recover_component(candidate, edges, scores, q, k, threshold):
@@ -46,18 +47,48 @@ class PrismCommunityPredictor:
         self.predictor, self.snapshots = load_predictor(slices_dir, checkpoint, device)
         self.threshold = threshold
         self.batch_size = batch_size
+        self.prepared_t = None
 
-    def predict(self, q, k, t):
+    def prepare_time(self, t):
+        if t < getattr(self.predictor, "fit_end_t", 0):
+            raise ValueError("query time precedes fit_end_t")
+        if t != getattr(self, "prepared_t", None):
+            self.predictor.prepare_time(t)
+            self.prepared_t = t
+
+    def initialize_time(self, t):
+        self.predictor.initialize_time(t)
+        self.prepared_t = t
+
+    def _score_candidates(self, q, k, t):
         if k not in range(3, 8):
             raise ValueError("valid community k is 3..7")
-        self.predictor.prepare_time(t)
+        self.prepare_time(t)
         candidate = historical_community_union(self.snapshots, q, k, t)
         if not candidate:
-            return frozenset()
+            return frozenset(), (), ()
         edges = self.predictor.history.edge_pairs(candidate)
         scores = self.predictor.score_edges(edges, target_t=t + 1,
                                             batch_size=self.batch_size)
-        return recover_component(candidate, edges, scores, q, k, self.threshold)
+        return candidate, edges, scores
+
+    def predict_candidate_edges(self, q, k, t):
+        candidate, edges, scores = self._score_candidates(q, k, t)
+        return candidate, (pair for pair, score in zip(edges, scores) if score >= self.threshold)
+
+    def _predict_edges(self, q, k, t):
+        candidate, edges, scores = self._score_candidates(q, k, t)
+        return recover_component(candidate, edges, scores, q, k, self.threshold), edges, scores
+
+    def predict(self, q, k, t):
+        return self._predict_edges(q, k, t)[0]
+
+    def query_community(self, q, k, t):
+        community, edges, scores = self._predict_edges(q, k, t)
+        return CommunityResult.from_edges(
+            community,
+            (pair for pair, score in zip(edges, scores) if score >= self.threshold),
+        )
 
 
 def evaluate(predictor, samples, *, start_t=None):

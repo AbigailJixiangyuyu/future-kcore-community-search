@@ -2,7 +2,8 @@
 """Run selected snapshot baseline trainings sequentially on one GPU."""
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -28,11 +29,16 @@ DATASETS = {
     "sx-stackoverflow": ("sx-stackoverflow", "step_604800_window_2419200"),
     "tgbl-coin": ("tgbl-coin", "step_86400_window_86400"),
 }
+# Keep historical data addressable for explicit checkpoint inspection.
+FORMAL_DATASETS = tuple(name for name in DATASETS if name != "mooc")
 DEFAULT_DATASETS = ("lastfm", "reddit", "sx-askubuntu", "sx-superuser")
-METHODS = ("eagle", "zebra", "swift", "tfwaveformer", "prism")
+from methods.baseline_names import AUTHOR_MODELS, AVAILABLE, FORMAL
+
+METHODS = FORMAL
 MIN_FREE_BYTES = 4 * 1024 ** 3
 
 from datasets.baseline_split import CURRENT_SPLIT, LEGACY_SPLIT, training_boundaries
+from scripts.training_timeout import TRAINING_TIMEOUT_SECONDS, wait_for_training
 
 
 def _write_json(path, payload):
@@ -68,11 +74,13 @@ def _train(job, job_path):
                NUMBA_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2",
                PYTHONUNBUFFERED="1")
 
-    if method == "eagle":
+    epochs = 1 if job.get("smoke") else 50
+    if method in ("eagle", "eagle_hybrid"):
         from scripts.launch_eagle_time_training import prepare_run
 
         run, metadata = prepare_run(dataset, BASELINES / "EAGLE", output.parent,
-                                    epochs=50, gpu=0, split_rule=split_rule)
+                                    epochs=epochs, gpu=0, split_rule=split_rule,
+                                    hybrid=method == "eagle_hybrid")
         _update(job_path, artifact=str(run), checkpoint=metadata["checkpoint"])
         _run(metadata["command"][1:], run, env=env)
         if not Path(metadata["checkpoint"]).is_file():
@@ -102,6 +110,14 @@ def _train(job, job_path):
         if len(sidecars) != 1 or not Path(str(sidecars[0])[:-len(".split.json")]).is_file():
             raise FileNotFoundError("Zebra checkpoint and snapshot split sidecar were not produced")
         _update(job_path, checkpoint=str(sidecars[0])[:-len(".split.json")])
+    elif method in AUTHOR_MODELS:
+        _run([sys.executable, "-u", "-m", "training.baselines.temporal_links",
+              method, slices, "--output-dir", output, "--split-rule", split_rule,
+              "--dataset", dataset, "--epochs", epochs],
+             ROOT, env=env)
+        if not (output / "best.pt").is_file():
+            raise FileNotFoundError(method + " did not produce its trained checkpoint")
+        _update(job_path, artifact=str(output), checkpoint=str(output / "best.pt"))
     elif method == "swift":
         _run(["bash", BASELINES / "SWIFT/run_local.sh",
               BASELINES / "SWIFT/snapshot_adapter.py", slices,
@@ -141,8 +157,8 @@ def worker(job_path):
         free = shutil.disk_usage(batch).free
         if free < MIN_FREE_BYTES:
             raise RuntimeError("insufficient disk space: {} bytes free".format(free))
-        _update(job_path, status="running", pid=os.getpid(),
-                started_at=datetime.now(timezone.utc).isoformat())
+        _update(job_path, status="running", pid=os.getpid(), pgid=os.getpgrp(),
+                started_at=job.get("started_at", datetime.now(timezone.utc).isoformat()))
         print("running on cuda:0: {} {} ({} bytes free)".format(
             job["method"], job["dataset"], free), flush=True)
         _train(job, job_path)
@@ -157,25 +173,45 @@ def worker(job_path):
 
 def run_batch(batch):
     batch = Path(batch).resolve()
-    manifest_path = batch / "manifest.json"
-    manifest = _update(manifest_path, status="running", supervisor_pid=os.getpid())
-    for path in manifest["jobs"]:
-        job = json.loads(Path(path).read_text())
-        with Path(job["log"]).open("ab", buffering=0) as log:
-            process = subprocess.run(
-                [sys.executable, "-u", __file__, "worker", str(path)],
-                cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=log,
-                stderr=subprocess.STDOUT, check=False,
-            )
-        if process.returncode and json.loads(Path(path).read_text())["status"] != "failed":
-            _update(path, status="failed", error="worker exited {}".format(
-                process.returncode), finished_at=datetime.now(timezone.utc).isoformat())
-        print("{} {}: {}".format(job["method"], job["dataset"], process.returncode),
-              flush=True)
-    jobs = [json.loads(Path(path).read_text()) for path in manifest["jobs"]]
-    _update(manifest_path, status="complete" if all(
-        job["status"] == "complete" for job in jobs) else "finished_with_failures",
-        finished_at=datetime.now(timezone.utc).isoformat())
+    with (batch / "supervisor.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        manifest_path = batch / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        if manifest["status"] != "scheduled":
+            raise RuntimeError("batch already started: {}".format(batch))
+        manifest = _update(manifest_path, status="running", supervisor_pid=os.getpid())
+        for path in manifest["jobs"]:
+            job = json.loads(Path(path).read_text())
+            if job["status"] != "scheduled":
+                continue
+            started = datetime.now(timezone.utc)
+            _update(path, started_at=started.isoformat(),
+                    timeout_seconds=TRAINING_TIMEOUT_SECONDS,
+                    deadline_at=(started + timedelta(seconds=TRAINING_TIMEOUT_SECONDS)).isoformat())
+            with Path(job["log"]).open("ab", buffering=0) as log:
+                process = subprocess.Popen(
+                    [sys.executable, "-u", __file__, "worker", str(path)],
+                    cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=log,
+                    stderr=subprocess.STDOUT, start_new_session=True,
+                )
+                try:
+                    code = wait_for_training(process)
+                except subprocess.TimeoutExpired:
+                    _update(path, status="timed_out",
+                            error="training exceeded {} seconds".format(TRAINING_TIMEOUT_SECONDS),
+                            returncode=process.returncode,
+                            finished_at=datetime.now(timezone.utc).isoformat())
+                    print("{} {}: timed_out".format(job["method"], job["dataset"]), flush=True)
+                    continue
+            if code and json.loads(Path(path).read_text())["status"] != "failed":
+                _update(path, status="failed", error="worker exited {}".format(
+                    code), finished_at=datetime.now(timezone.utc).isoformat())
+            print("{} {}: {}".format(job["method"], job["dataset"], code),
+                  flush=True)
+        jobs = [json.loads(Path(path).read_text()) for path in manifest["jobs"]]
+        _update(manifest_path, status="complete" if all(
+            job["status"] == "complete" for job in jobs) else "finished_with_failures",
+            finished_at=datetime.now(timezone.utc).isoformat())
 
 
 def _select(requested, available, label):
@@ -189,48 +225,63 @@ def _select(requested, available, label):
 
 
 def launch(dataset_names=None, method_names=None, *, start=True,
-           split_rule=CURRENT_SPLIT):
+           split_rule=CURRENT_SPLIT, jobs=None, smoke=False):
     from datasets.baseline_eval import load_test_samples
-    from datasets.baseline_split import test_start_t
     from datasets.dataset_builder import load_time_slice_manifest
     import torch
 
     if not torch.cuda.is_available():
         raise RuntimeError("cuda:0 is required for all training jobs")
 
-    dataset_names = _select(dataset_names, DATASETS, "dataset")
-    method_names = _select(method_names, METHODS, "method")
+    dataset_names = _select(dataset_names, FORMAL_DATASETS, "dataset")
+    method_names = _select(METHODS if method_names is None else method_names,
+                           AVAILABLE, "method")
+    if smoke and not set(method_names) <= set(AUTHOR_MODELS + ("eagle_hybrid",)):
+        raise ValueError("smoke requires author models or eagle_hybrid")
+    if jobs is not None:
+        jobs = tuple(jobs)
+        if not jobs or len(set(jobs)) != len(jobs):
+            raise ValueError("jobs must be non-empty and distinct")
+        if any(dataset not in dataset_names or method not in method_names
+               for dataset, method in jobs):
+            raise ValueError("jobs must use selected datasets and methods")
+        jobs = set(jobs)
     counts = {}
     for name in dataset_names:
         source_name, configuration = DATASETS[name]
         slices = ROOT / "data" / source_name / "time_slices" / configuration
         manifest = load_time_slice_manifest(slices)
         count = len(manifest["slices"])
-        training_boundaries(count, split_rule)
+        _, fit_end = training_boundaries(count, split_rule)
         load_test_samples(slices, count)
-        counts[name] = (slices, count, test_start_t(count))
+        counts[name] = (slices, count, fit_end)
     results = ROOT / "results"
     results.mkdir(parents=True, exist_ok=True)
     label = "baseline_70_15_15_" if split_rule == CURRENT_SPLIT else "baseline_7x3_"
+    if smoke:
+        label = "baseline_smoke_"
     batch = Path(tempfile.mkdtemp(prefix=label +
                    datetime.now().strftime("%Y%m%d_%H%M%S") + "_", dir=results))
     (batch / "jobs").mkdir()
     (batch / "logs").mkdir()
-    jobs = []
+    job_paths = []
     for method in method_names:
-        for dataset, (slices, count, start) in counts.items():
+        for dataset, (slices, count, test_start) in counts.items():
+            if jobs is not None and (dataset, method) not in jobs:
+                continue
             name = "{}__{}".format(method, dataset)
             path = batch / "jobs" / (name + ".json")
             log = batch / "logs" / (name + ".log")
             _write_json(path, dict(method=method, dataset=dataset,
-                        snapshot_count=count, test_start_t=start,
+                        snapshot_count=count, test_start_t=test_start,
                         slices_dir=str(slices), batch_dir=str(batch),
-                        log=str(log), split_rule=split_rule, status="scheduled"))
-            jobs.append(path)
+                        log=str(log), split_rule=split_rule, status="scheduled", smoke=smoke,
+                        timeout_seconds=TRAINING_TIMEOUT_SECONDS))
+            job_paths.append(path)
     manifest_path = batch / "manifest.json"
     _write_json(manifest_path, dict(protocol=split_rule,
                 datasets=list(dataset_names), methods=list(method_names),
-                jobs=[str(job) for job in jobs], status="scheduled",
+                jobs=[str(job) for job in job_paths], status="scheduled",
                 created_at=datetime.now(timezone.utc).isoformat()))
     if start:
         with (batch / "supervisor.log").open("ab", buffering=0) as log:
@@ -247,6 +298,10 @@ def status(batch):
     manifest = json.loads((batch / "manifest.json").read_text())
     for path in manifest["jobs"]:
         job = json.loads(Path(path).read_text())
+        if job.get("reused_checkpoint") and job["status"] == "complete":
+            print("reused {:15} {:17} source_status={} {}".format(
+                job["method"], job["dataset"], job["source_status"], job["reused_checkpoint"]))
+            continue
         print("{} {:15} {:17} pid={} {}".format(
             job["status"], job["method"], job["dataset"], job.get("pid", "-"),
             job.get("error", job.get("checkpoint", ""))))
@@ -256,16 +311,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     launch_parser = sub.add_parser("launch")
-    launch_parser.add_argument("--datasets", nargs="+", choices=sorted(DATASETS),
+    launch_parser.add_argument("--datasets", nargs="+", choices=sorted(FORMAL_DATASETS),
                                default=list(DEFAULT_DATASETS))
-    launch_parser.add_argument("--methods", nargs="+", choices=sorted(METHODS),
+    launch_parser.add_argument("--smoke", action="store_true", help="isolated one-epoch run")
+    launch_parser.add_argument("--methods", nargs="+", choices=sorted(AVAILABLE),
                                default=list(METHODS))
+    launch_parser.add_argument("--job", action="append", metavar="DATASET:METHOD",
+                               help="Run only selected dataset/method pairs; repeat as needed")
     sub.add_parser("run-batch").add_argument("batch")
     sub.add_parser("worker").add_argument("job")
     sub.add_parser("status").add_argument("batch")
     args = parser.parse_args()
     if args.command == "launch":
-        launch(args.datasets, args.methods)
+        if args.job:
+            pairs = [tuple(value.split(":")) for value in args.job]
+            if any(len(pair) != 2 for pair in pairs):
+                parser.error("--job must be DATASET:METHOD")
+            launch(list(dict.fromkeys(dataset for dataset, _ in pairs)),
+                   list(dict.fromkeys(method for _, method in pairs)), jobs=pairs, smoke=args.smoke)
+        else:
+            launch(args.datasets, args.methods, smoke=args.smoke)
     elif args.command == "run-batch":
         run_batch(args.batch)
     elif args.command == "worker":

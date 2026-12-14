@@ -1,6 +1,7 @@
 """Load EAGLE's frozen snapshot scorer against the shared snapshot store."""
 
 import importlib.util
+import json
 from pathlib import Path
 import sys
 
@@ -63,3 +64,12 @@ def load_predictor(snapshots, *, config, checkpoint=None, device="cpu", eagle_ro
     return runtime.EagleSnapshotPredictor(
         SnapshotEdges(snapshots), config=config, checkpoint=checkpoint, device=device,
     )
+
+
+def load_paper_predictor(snapshots, spec, device):
+    config = json.loads(Path(spec["config"]).read_text())
+    if config["branch"] != "paper_hybrid" or spec.get("lambda") is None:
+        raise ValueError("EAGLE-Hybrid requires paper_hybrid config and calibrated lambda")
+    config["yita"] = spec["lambda"]
+    return load_predictor(snapshots, config=load_runtime().SnapshotInferenceConfig(**config),
+                          checkpoint=spec["checkpoint"], device=device)

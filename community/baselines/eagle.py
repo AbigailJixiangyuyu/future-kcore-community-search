@@ -16,6 +16,7 @@ from datasets.baseline_eval import (evaluation_start_t, load_test_samples,
 from datasets.dataset_builder import build_snapshots, load_time_slice_manifest
 from methods.eagle import DEFAULT_ROOT, load_predictor, load_runtime
 from community.baselines.baseline_graph import PredictedGraph
+from community.result import CommunityResult
 
 
 VALID_KS = (3, 4, 5, 6, 7)
@@ -41,11 +42,20 @@ class EagleCommunityPredictor:
         self._neighbors = defaultdict(set)
 
     def prepare_time(self, t):
+        self._prepare_time(t, initializing=False)
+
+    def initialize_time(self, t):
+        self._prepare_time(t, initializing=True)
+
+    def _prepare_time(self, t, *, initializing):
         if not isinstance(t, int) or isinstance(t, bool) or not 0 <= t < len(self.snapshots) - 1:
             raise IndexError("prediction requires t and t+1")
         if self.prepared_t is not None and t < self.prepared_t:
             raise ValueError("history cannot move backwards")
-        self.scorer.prepare_time(t)
+        if initializing:
+            self.scorer.initialize_time(t)
+        else:
+            self.scorer.prepare_time(t)
         start = 0 if self.prepared_t is None else self.prepared_t + 1
         for index in range(start, t + 1):
             snapshot = self.snapshots[index]
@@ -66,22 +76,36 @@ class EagleCommunityPredictor:
             raise ValueError("k must be 3..7")
         if t != self.prepared_t:
             raise ValueError("prepare requested time first")
+        fit_end = getattr(self.scorer.config, "fit_end_t", None)
+        if fit_end is not None and t < fit_end:
+            raise ValueError("query time precedes fit_end_t")
         return frozenset(self._communities[k].get(q, ()))
 
-    def query(self, q, k, t):
+    def _score_candidates(self, q, k, t):
         candidate = self.candidate(q, k, t)
-        nodes = np.asarray(sorted(candidate), dtype=np.int64)
-        positions = {int(node): i for i, node in enumerate(nodes)}
+        nodes = sorted(candidate)
         # Read only edges observed through t; no all-snapshot edge index.
-        pairs = [(u, v) for u in nodes for v in sorted(self._neighbors.get(int(u), ()))
-                 if v in positions]
+        pairs = [(u, v) for u in nodes for v in sorted(self._neighbors.get(u, ()))
+                 if v in candidate]
         selected = []
         for start in range(0, len(pairs), self.pair_batch_size):
             batch = np.asarray(pairs[start:start + self.pair_batch_size], dtype=np.int64)
             scores = self.scorer.score_edges(batch, target_t=t + 1,
                                               batch_size=self.pair_batch_size)
-            selected.extend(tuple(edge) for edge in batch[scores > self.threshold])
+            keep = scores >= self.threshold if self.scorer.config.branch == "paper_hybrid" else scores > self.threshold
+            selected.extend(tuple(edge) for edge in batch[keep])
+        return nodes, selected, len(pairs)
+
+    def predict_candidate_edges(self, q, k, t):
+        if self.prepared_t != t:
+            self.prepare_time(t)
+        nodes, selected, _ = self._score_candidates(q, k, t)
+        return nodes, selected
+
+    def _query_graph(self, q, k, t):
+        nodes, selected, pair_count = self._score_candidates(q, k, t)
         if selected:
+            positions = {node: i for i, node in enumerate(nodes)}
             indices = np.asarray([(positions[u], positions[v]) for u, v in selected], dtype=np.int64)
             row = np.concatenate((indices[:, 0], indices[:, 1]))
             col = np.concatenate((indices[:, 1], indices[:, 0]))
@@ -90,10 +114,20 @@ class EagleCommunityPredictor:
         else:
             adjacency = sparse.csr_matrix((len(nodes), len(nodes)), dtype=np.bool_)
         graph = PredictedGraph(nodes, adjacency)
-        return graph.community(candidate, q, k), {
-            "candidate_size": len(nodes), "scored_edge_count": len(pairs),
+        return graph.community(nodes, q, k), graph, {
+            "candidate_size": len(nodes), "scored_edge_count": pair_count,
             "selected_edge_count": graph.edge_count,
         }
+
+    def query(self, q, k, t):
+        community, _graph, stats = self._query_graph(q, k, t)
+        return community, stats
+
+    def query_community(self, q, k, t):
+        if self.prepared_t != t:
+            self.prepare_time(t)
+        community, graph, _stats = self._query_graph(q, k, t)
+        return CommunityResult.from_edges(community, graph.induced_edges(community))
 
 
 def load_eagle_run(slices_dir, checkpoint, *, config_path, device="cpu", eagle_root=DEFAULT_ROOT):

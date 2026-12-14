@@ -192,10 +192,15 @@ class TFWaveFormerSnapshotPredictor:
 
     def prepare_time(self, t):
         t = integer(t, "t")
-        if t >= len(self.snapshots):
-            raise IndexError("t outside snapshot sequence")
         if t < self.fit_end_t:
             raise ValueError("t precedes fit_end_t; fitted weights would leak future data")
+        return self.initialize_time(t)
+
+    def initialize_time(self, t):
+        """Replay a prefix; score_edges remains blocked until fitting history is verified."""
+        t = integer(t, "t")
+        if t >= len(self.snapshots):
+            raise IndexError("t outside snapshot sequence")
         if t < self.prepared_t:
             raise ValueError("cannot move history backwards")
         if self.prepared_t >= self.fit_end_t and not self._fit_verified:

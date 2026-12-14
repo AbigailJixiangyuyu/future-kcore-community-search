@@ -233,15 +233,22 @@ class SnapshotView(Mapping):
         self.time = time
 
     def __getitem__(self, key):
+        observed = self.store._observed_snapshot
+        if observed is not None and observed[0] == self.time and key in observed[1]:
+            return observed[1][key]
         if key not in self.store.keys[self.time]:
             raise KeyError(key)
         return self.store._load(self.time, _group(key))[key]
 
     def __iter__(self):
-        return iter(self.store.keys[self.time])
+        keys = dict.fromkeys(self.store.keys[self.time])
+        observed = self.store._observed_snapshot
+        if observed is not None and observed[0] == self.time:
+            keys.update(dict.fromkeys(observed[1]))
+        return iter(keys)
 
     def __len__(self):
-        return len(self.store.keys[self.time])
+        return sum(1 for _ in self)
 
 
 class SnapshotStore(Sequence):
@@ -263,6 +270,13 @@ class SnapshotStore(Sequence):
         self.set_core_lookback(core_lookback)
         self._cache = {name: OrderedDict() for name in self._limits}
         self.load_counts = {name: 0 for name in self._limits}
+        self._observed_snapshot = None
+
+    def install_observed_snapshot(self, time, snapshot):
+        """Use freshly computed fields for one snapshot without changing disk caches."""
+        if not 0 <= time < len(self):
+            raise IndexError(time)
+        self._observed_snapshot = (time, snapshot)
 
     def set_core_lookback(self, lookback):
         if lookback <= 0:
@@ -323,10 +337,18 @@ class SnapshotStore(Sequence):
         for name, cache in self._cache.items():
             if name != "core":
                 cache.clear()
+        if self._observed_snapshot is not None:
+            time, snapshot = self._observed_snapshot
+            self._cache["core"][time] = {"core_dict": snapshot["core_dict"]}
+            self._cache["core"].move_to_end(time)
+            while len(self._cache["core"]) > self._limits["core"]:
+                self._cache["core"].popitem(last=False)
+            self._observed_snapshot = None
 
     def clear(self):
         for cache in self._cache.values():
             cache.clear()
+        self._observed_snapshot = None
 
     def resident_times(self):
         return {name: list(cache) for name, cache in self._cache.items()}

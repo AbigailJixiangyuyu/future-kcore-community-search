@@ -56,6 +56,7 @@ def predict_community(predictor, q, k, t):
         "candidate_selection": "q_rooted_predicted_coreness_threshold_bfs",
         "edge_candidates": "cached_tppr_vertices_within_bfs_set",
         "deficit_policy": "immediate_effective_core_two_hop_product_sum_to_k",
+        "second_order_scoring": "recordwise_tppr_through_min_arrival_plus_one_and_t",
         "node_processing_order": "affected_visited_first_then_effective_core_desc_id_asc",
         "branch_processing": "immediate_per_node",
         "effective_coreness": result.effective_coreness,

@@ -15,6 +15,7 @@ from datasets.baseline_eval import (evaluation_start_t, load_test_samples,
 from datasets.dataset_builder import build_snapshots, load_time_slice_manifest
 from methods.tfwaveformer import DEFAULT_ROOT, SnapshotEdges, load_runtime
 from community.baselines.baseline_graph import component_after_peeling
+from community.result import CommunityResult
 
 
 KS = (3, 4, 5, 6, 7)
@@ -38,12 +39,21 @@ class TFWaveFormerCommunityPredictor:
         self.adjacency = defaultdict(set)
 
     def prepare_time(self, t):
+        self._prepare_time(t, initializing=False)
+
+    def initialize_time(self, t):
+        self._prepare_time(t, initializing=True)
+
+    def _prepare_time(self, t, *, initializing):
         if not isinstance(t, int) or not 0 <= t < len(self.snapshots) - 1:
             raise IndexError("prediction requires t and a next-snapshot slot")
         if t < self.prepared_t:
             raise ValueError("cannot move history backwards")
         # Verify fitted history before exposing newly indexed candidates.
-        self.link_predictor.prepare_time(t)
+        if initializing:
+            self.link_predictor.initialize_time(t)
+        else:
+            self.link_predictor.prepare_time(t)
         for step in range(self.prepared_t + 1, t + 1):
             snapshot = self.snapshots[step]
             self.communities.append(snapshot["k_core_comps"])
@@ -65,11 +75,13 @@ class TFWaveFormerCommunityPredictor:
                         break
         return frozenset(nodes)
 
-    def predict(self, q, k, t):
+    def _score_candidates(self, q, k, t):
         if k not in KS:
             raise ValueError("k must be in 3..7")
         if t != self.prepared_t:
             raise ValueError("prepare_time(t) before querying")
+        if t < getattr(self.link_predictor, "fit_end_t", 0):
+            raise ValueError("query time precedes fit_end_t")
         started = time.perf_counter()
         candidate = self.candidate(q, k)
         candidate_s = time.perf_counter() - started
@@ -95,18 +107,39 @@ class TFWaveFormerCommunityPredictor:
                         score_batch()
                         batch = []
         score_batch()
-        score_s = time.perf_counter() - started - candidate_s
+        return candidate, accepted, {
+            "candidate_size": len(candidate), "pair_count": pair_count,
+            "predicted_edge_count": len(accepted), "candidate_search_s": candidate_s,
+            "edge_prediction_s": time.perf_counter() - started - candidate_s,
+        }
+
+    def predict_candidate_edges(self, q, k, t):
+        if self.prepared_t != t:
+            self.prepare_time(t)
+        candidate, accepted, _ = self._score_candidates(q, k, t)
+        return candidate, accepted
+
+    def _predict_edges(self, q, k, t):
+        started = time.perf_counter()
+        candidate, accepted, timing = self._score_candidates(q, k, t)
+        community_start = time.perf_counter()
         community = component_after_peeling(candidate, accepted, q, k)
-        elapsed = time.perf_counter() - started
+        ended = time.perf_counter()
         return {
+            **timing,
             "q": int(q), "k": k, "t": t, "target_t": t + 1,
             "community": sorted(community), "community_size": len(community),
-            "candidate_size": len(candidate), "pair_count": pair_count,
-            "predicted_edge_count": len(accepted),
-            "candidate_search_s": candidate_s, "edge_prediction_s": score_s,
-            "community_search_s": elapsed - candidate_s - score_s,
-            "query_s": elapsed,
-        }
+            "community_search_s": ended - community_start, "query_s": ended - started,
+        }, accepted
+
+    def predict(self, q, k, t):
+        return self._predict_edges(q, k, t)[0]
+
+    def query_community(self, q, k, t):
+        if self.prepared_t != t:
+            self.prepare_time(t)
+        result, edges = self._predict_edges(q, k, t)
+        return CommunityResult.from_edges(result["community"], edges)
 
 
 def evaluate(predictor, samples, *, start_t, max_samples=None):

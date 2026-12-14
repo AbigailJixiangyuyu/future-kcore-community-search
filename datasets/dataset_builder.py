@@ -121,8 +121,9 @@ def load_slice_edges(slices_dir, manifest, slice_info):
     return _load_slice_edges(Path(slices_dir) / filename)
 
 
-def _build_snapshot(slice_edges):
-    unique_nodes = sorted({node for edge in slice_edges for node in edge})
+def _build_snapshot(slice_edges, *, nodes=(), include_components=True,
+                    include_h_index=True, h_index_order=MAX_H_INDEX_ORDER):
+    unique_nodes = sorted(set(nodes) | {node for edge in slice_edges for node in edge})
     node_to_id = {node: index for index, node in enumerate(unique_nodes)}
     id_to_node = {index: node for node, index in node_to_id.items()}
 
@@ -146,7 +147,7 @@ def _build_snapshot(slice_edges):
     max_core = int(max(core_values)) if core_values else 0
 
     k_core_comps = {}
-    for k in TARGET_KS:
+    for k in TARGET_KS if include_components else ():
         if k > max_core:
             continue
         cumulative_ids = {
@@ -177,18 +178,19 @@ def _build_snapshot(slice_edges):
         "max_core": max_core,
         "k_core_comps": k_core_comps,
     }
-    _add_h_index_features(snapshot)
+    if include_h_index and h_index_order:
+        _add_h_index_features(snapshot, max_order=h_index_order)
     return snapshot
 
 
-def _add_h_index_features(snapshot):
-    """Add the fixed set of h-index levels used by structural features."""
+def _add_h_index_features(snapshot, *, max_order=MAX_H_INDEX_ORDER):
+    """Add the h-index levels used by this snapshot's structural features."""
     # Derived distributions cannot survive a rebuild of their source values.
     snapshot.pop(STRUCTURE_DISTRIBUTION_KEY, None)
     h_index_dicts = compute_h_index_levels(
         snapshot["edge_list"],
         snapshot["core_dict"],
-        max_order=MAX_H_INDEX_ORDER,
+        max_order=max_order,
     )
     snapshot["h_index_dicts"] = h_index_dicts
     snapshot["max_h_index"] = _first_order_hmax(snapshot)

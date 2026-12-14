@@ -6,12 +6,16 @@ import numpy as np
 
 
 MAX_H_INDEX_ORDER = 3
+DEFAULT_STRUCTURE_ORDER = MAX_H_INDEX_ORDER + 1
+MAX_STRUCTURE_ORDER = 5
 STRUCTURE_DISTRIBUTION_VERSION = 1
 STRUCTURE_DISTRIBUTION_KEY = "structure_distributions"
 
 
 def _h_index_values(snapshot, max_order):
     """Use intermediates if available; otherwise rebuild them transiently."""
+    if max_order == 0:
+        return {}
     levels = snapshot.get("h_index_dicts")
     if isinstance(levels, Mapping) and all(
         isinstance(levels.get(order), Mapping) for order in range(1, max_order + 1)
@@ -27,7 +31,7 @@ def has_structure_distributions(snapshot, cmax):
     return validated_structure_distributions(snapshot, cmax) is not None
 
 
-def validated_structure_distributions(snapshot, cmax):
+def validated_structure_distributions(snapshot, cmax, *, order=DEFAULT_STRUCTURE_ORDER):
     """Return the cache and sorted row IDs after one validation, or None.
 
     Callers constructing model inputs can reuse these local references instead
@@ -40,12 +44,12 @@ def validated_structure_distributions(snapshot, cmax):
     values = cached.get("values")
     if not (
         cached.get("version") == STRUCTURE_DISTRIBUTION_VERSION
-        and cached.get("order") == MAX_H_INDEX_ORDER + 1
+        and cached.get("order") == order
         and cached.get("cmax") == cmax
         and isinstance(rows, dict)
         and isinstance(values, np.ndarray)
         and values.dtype in (np.dtype("float32"), np.dtype("float64"))
-        and values.shape == (len(rows), (MAX_H_INDEX_ORDER + 1) * (cmax + 1))
+        and values.shape == (len(rows), order * (cmax + 1))
     ):
         return None
     nodes = sorted(snapshot["core_dict"])
@@ -56,8 +60,8 @@ def validated_structure_distributions(snapshot, cmax):
     return cached, nodes
 
 
-def add_structure_distributions(snapshot, cmax):
-    """Precompute every node's four distributions once, before inference.
+def add_structure_distributions(snapshot, cmax, *, order=DEFAULT_STRUCTURE_ORDER):
+    """Precompute every node's requested distributions once, before inference.
 
     Compute and store the model-input float32 representation.
     """
@@ -65,6 +69,7 @@ def add_structure_distributions(snapshot, cmax):
         raise TypeError("cmax must be an integer")
     if cmax < 0:
         raise ValueError("cmax must be non-negative")
+    _validate_structure_order(order)
     nodes = sorted(snapshot["core_dict"])
     adjacency = {node: set() for node in nodes}
     for edge in snapshot["edge_list"]:
@@ -72,12 +77,11 @@ def add_structure_distributions(snapshot, cmax):
         if u != v:
             adjacency.setdefault(u, set()).add(v)
             adjacency.setdefault(v, set()).add(u)
-    order = MAX_H_INDEX_ORDER + 1
     # Rebuild missing intermediates once for the entire table, not once per node.
     working = {
         "edge_list": snapshot["edge_list"],
         "core_dict": snapshot["core_dict"],
-        "h_index_dicts": _h_index_values(snapshot, MAX_H_INDEX_ORDER),
+        "h_index_dicts": _h_index_values(snapshot, order - 1),
     }
     values = np.empty((len(nodes), order * (cmax + 1)), dtype=np.float32)
     for row, node in enumerate(nodes):
@@ -91,6 +95,18 @@ def add_structure_distributions(snapshot, cmax):
         "node_rows": {node: row for row, node in enumerate(nodes)},
         "values": values,
     }
+
+
+def structure_distribution_table(snapshot, cmax, order, *, recompute=False):
+    """Return a matching table or materialize one from the observed graph."""
+    if not recompute:
+        validated = validated_structure_distributions(snapshot, cmax, order=order)
+        if validated is not None:
+            return validated
+    working = {key: snapshot[key] for key in ("edge_list", "core_dict")}
+    add_structure_distributions(working, cmax, order=order)
+    table = working[STRUCTURE_DISTRIBUTION_KEY]
+    return table, list(table["node_rows"])
 
 
 def cached_structure_representation(snapshot, node, order, cmax):
@@ -168,6 +184,13 @@ def compute_h_index_levels(edge_list, nodes, max_order=MAX_H_INDEX_ORDER):
     return levels
 
 
+def _validate_structure_order(order):
+    if not isinstance(order, int):
+        raise TypeError("order must be an integer")
+    if not 1 <= order <= MAX_STRUCTURE_ORDER:
+        raise ValueError(f"order must be in [1, {MAX_STRUCTURE_ORDER}]")
+
+
 def structure_representation(snapshots, u, t, order, cmax, adjacency=None):
     """Return the fixed-width structural representation S_t(u).
 
@@ -183,10 +206,7 @@ def structure_representation(snapshots, u, t, order, cmax, adjacency=None):
         raise TypeError("t must be an integer snapshot index")
     if t < 0 or t >= len(snapshots):
         raise IndexError(f"t must be in [0, {len(snapshots) - 1}]")
-    if not isinstance(order, int):
-        raise TypeError("order must be an integer")
-    if not 1 <= order <= MAX_H_INDEX_ORDER + 1:
-        raise ValueError(f"order must be in [1, {MAX_H_INDEX_ORDER + 1}]")
+    _validate_structure_order(order)
     if not isinstance(cmax, int):
         raise TypeError("cmax must be an integer")
     if cmax < 0:

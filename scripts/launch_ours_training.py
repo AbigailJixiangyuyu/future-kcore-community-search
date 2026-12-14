@@ -2,7 +2,7 @@
 """Launch selected Ours trainings sequentially on cuda:0."""
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 import json
 import math
@@ -19,7 +19,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.training_timeout import TRAINING_TIMEOUT_SECONDS, wait_for_training
+
 DATASETS = {
+    "email": "data/email-Eu-core-temporal/time_slices/step_302400_window_604800",
     "reddit": "data/reddit/time_slices/step_86400_window_259200",
     "lastfm": "data/lastfm/time_slices/step_604800_window_2419200",
     "sx-askubuntu": "data/sx-askubuntu/time_slices/step_604800_window_2419200",
@@ -94,6 +97,7 @@ def launch(datasets=None, *, start=True):
         count = len(load_time_slice_manifest(slices)["slices"])
         jobs[name] = {
             "status": "queued",
+            "timeout_seconds": TRAINING_TIMEOUT_SECONDS,
             "slices_dir": str(slices),
             "split_config": prediction_split_config(count),
         }
@@ -134,6 +138,8 @@ def run(run_dir):
                    NUMBA_NUM_THREADS="2", PYTHONUNBUFFERED="1")
         for name in state["order"]:
             job = state["jobs"][name]
+            if job["status"] != "queued":
+                continue
             slices = Path(job["slices_dir"])
             output = run_dir / (name + ".pt")
             log_path = run_dir / (name + ".log")
@@ -142,7 +148,10 @@ def run(run_dir):
                 "--output", str(output), "--device", "cuda:0",
                 "--train-ratio", "0.7", "--val-ratio", "0.15",
             ]
-            job.update(command=command, log=str(log_path), started_at=_now())
+            started = datetime.now(timezone.utc)
+            job.update(command=command, log=str(log_path), started_at=started.isoformat(),
+                       timeout_seconds=TRAINING_TIMEOUT_SECONDS,
+                       deadline_at=(started + timedelta(seconds=TRAINING_TIMEOUT_SECONDS)).isoformat())
             try:
                 free = shutil.disk_usage(run_dir).free
                 if free < MIN_FREE_BYTES:
@@ -150,19 +159,22 @@ def run(run_dir):
                 with log_path.open("ab", buffering=0) as log:
                     process = subprocess.Popen(
                         command, cwd=str(ROOT), env=env, stdin=subprocess.DEVNULL,
-                        stdout=log, stderr=subprocess.STDOUT,
+                        stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                     )
-                    job.update(status="running", pid=process.pid)
+                    job.update(status="running", pid=process.pid, pgid=process.pid)
                     _save(run_dir, state)
                     print("{} {} started pid={} free={} bytes".format(
                         _now(), name, process.pid, free), flush=True)
-                    code = process.wait()
+                    code = wait_for_training(process)
                 job["returncode"] = code
                 if code:
                     raise RuntimeError("training exited with code {}".format(code))
                 job.update(_validate(name, slices, output,
                                      job["split_config"]["snapshot_count"]))
                 job["status"] = "complete"
+            except subprocess.TimeoutExpired:
+                job.update(status="timed_out", returncode=process.returncode,
+                           error="training exceeded {} seconds".format(TRAINING_TIMEOUT_SECONDS))
             except Exception as error:
                 traceback.print_exc()
                 job.update(status="failed", error="{}: {}".format(

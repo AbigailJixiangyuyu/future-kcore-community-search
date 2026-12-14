@@ -70,14 +70,17 @@ def _load_or_prepare_features(
     config,
     t_ppr,
 ):
-    cache_stem = _feature_cache_stem(kmax, hmax, config)
-    cache_paths = {
-        split: cache_dir / f"{cache_stem}_{split}.npz"
-        for split in samples_by_split
-    }
-    structure_cache_path = cache_dir / f"{cache_stem}_structures.npy"
+    cache_paths = {}
+    structure_cache_path = None
+    if cache_dir is not None:
+        cache_stem = _feature_cache_stem(kmax, hmax, config)
+        cache_paths = {
+            split: cache_dir / f"{cache_stem}_{split}.npz"
+            for split in samples_by_split
+        }
+        structure_cache_path = cache_dir / f"{cache_stem}_structures.npy"
     if (
-        structure_cache_path.exists()
+        structure_cache_path is not None and structure_cache_path.exists()
         and all(path.exists() for path in cache_paths.values())
     ):
         arrays = {}
@@ -114,7 +117,6 @@ def _load_or_prepare_features(
             print(f"  incremental features: {done}/{total}")
             last_report[0] = now
 
-    cache_dir.mkdir(parents=True, exist_ok=True)
     arrays, structure_table = prepare_feature_arrays_by_split(
         snapshots,
         samples_by_split,
@@ -129,6 +131,7 @@ def _load_or_prepare_features(
         t_ppr=t_ppr,
         progress=report,
         structure_table_path=structure_cache_path,
+        recompute_structures=cache_dir is None,
     )
     for split_arrays in arrays.values():
         add_core_history_tokens(
@@ -137,9 +140,10 @@ def _load_or_prepare_features(
             kmax,
             lookback=config["core_lookback"],
         )
-    for split, split_arrays in arrays.items():
-        cache_path = cache_paths[split]
-        np.savez_compressed(str(cache_path), **split_arrays)
+    if cache_dir is None:
+        return arrays, structure_table
+    for split, cache_path in cache_paths.items():
+        np.savez_compressed(str(cache_path), **arrays[split])
         print(f"[features] Cached {split}: {cache_path}")
     print(
         f"[features] Cached {len(structure_table)} shared structures: "

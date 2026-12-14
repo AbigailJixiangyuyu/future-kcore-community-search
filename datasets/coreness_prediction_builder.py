@@ -10,6 +10,8 @@ from datasets.baseline_eval import evaluation_start_t
 from datasets.baseline_split import training_boundaries
 from methods.t_ppr import TemporalPPR
 from methods.h_index_representation import (
+    DEFAULT_STRUCTURE_ORDER,
+    structure_distribution_table,
     validated_structure_distributions,
 )
 from methods.tcs_representation import TCSStreamingIndex, tcs_representation
@@ -131,18 +133,19 @@ class CurrentSnapshotStructureFeatureTable:
 def _current_structure_table(temporal_ppr, order, hmax, t, influences):
     """Map selected neighbor IDs to G_t, never to their T-PPR event times."""
     snapshot = temporal_ppr.snapshots[t]
-    if order != 4:
-        return None
-    validated = validated_structure_distributions(snapshot, hmax)
-    if validated is None:
-        return None
-    cached, node_ids = validated
+    if order == DEFAULT_STRUCTURE_ORDER:
+        validated = validated_structure_distributions(snapshot, hmax)
+        if validated is None:
+            return None
+        cached, node_ids = validated
+    else:
+        cached, node_ids = structure_distribution_table(snapshot, hmax, order)
     known = np.asarray(node_ids, dtype=np.int64)
     if len(known) + 1 > np.iinfo(np.int32).max:
         raise OverflowError("current structure table exceeds int32 indexing")
     values = np.zeros((len(known) + 2, order * (hmax + 1)), dtype=np.float32)
     # Row 0: invalid slot. Row 1: a selected node absent from G_t; its
-    # closed neighborhood is itself with zero h-index/core in all four groups.
+    # closed neighborhood is itself with zero h-index/core in each group.
     values[1, ::hmax + 1] = 1.0
     values[2:] = cached["values"]
     mask = influences["mask"]
@@ -396,6 +399,7 @@ def prepare_feature_arrays_by_split(
     t_ppr=None,
     progress=None,
     structure_table_path=None,
+    recompute_structures=False,
 ):
     """Build indexed split features with one incremental T-PPR scan.
 
@@ -498,22 +502,16 @@ def prepare_feature_arrays_by_split(
     ):
         node, time = structure_key
         if time != current_time:
-            cached_rows = cached_values = cached = None
-            if order == 4:
-                cached = validated_structure_distributions(snapshots[time], hmax)
-                if cached is not None:
-                    cached_rows = cached[0]["node_rows"]
-                    cached_values = cached[0]["values"]
-            current_time = time
-        if cached_rows is not None:
-            row = cached_rows.get(node)
-            structure_table[structure_index] = (
-                cached_values[row] if row is not None else absent_structure
+            cached, _ = structure_distribution_table(
+                snapshots[time], hmax, order, recompute=recompute_structures,
             )
-        else:
-            structure_table[structure_index] = t_ppr.structure_feature(
-                node, time, order=order, cmax=hmax
-            ).astype(np.float32, copy=False)
+            cached_rows = cached["node_rows"]
+            cached_values = cached["values"]
+            current_time = time
+        row = cached_rows.get(node)
+        structure_table[structure_index] = (
+            cached_values[row] if row is not None else absent_structure
+        )
     if isinstance(structure_table, np.memmap):
         structure_table.flush()
     return arrays_by_split, structure_table
