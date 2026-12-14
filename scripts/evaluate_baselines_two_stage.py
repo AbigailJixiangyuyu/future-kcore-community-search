@@ -23,13 +23,11 @@ if str(ROOT) not in sys.path:
 from scripts import evaluate_communities as evaluator, full_graph_edge_f1
 from scripts.evaluate_communities_batch import _run_evaluation
 from scripts.evaluation_timeout import FINALIZE_GRACE_SECONDS
-from methods.baseline_names import FORMAL, AVAILABLE
+from methods.baseline_names import FORMAL
 
 
 PROTOCOL = "two_stage_validation_f1_v2"
 METHODS = FORMAL
-THRESHOLDS = (0.3, 0.4, 0.5, 0.6, 0.7)
-TIE_ORDER = (0.5, 0.4, 0.6, 0.3, 0.7)
 PAIRS_PER_CLASS = 1000
 SEED = 42
 STAGE_LIMIT_SECONDS = 3 * 60 * 60
@@ -40,8 +38,6 @@ REUSABLE = {"complete", "timed_out", "no_samples"}
 def _options(args):
     return {
         "device": args.device, "threads": args.threads, "seed": SEED,
-        "legacy_thresholds": list(THRESHOLDS), "legacy_tie_order": list(TIE_ORDER),
-        "legacy_sweep": args.legacy_sweep,
         "smoke_batch": str(args.smoke_batch.resolve()) if args.smoke_batch else None,
         "pairs_per_class": PAIRS_PER_CLASS, "stage_limit_seconds": STAGE_LIMIT_SECONDS,
         "sweep_protocol": full_graph_edge_f1.SAMPLED_PROTOCOL,
@@ -91,7 +87,6 @@ def _plan(args):
             else:
                 spec = evaluator.resolve_spec(dataset, method)
             job = {**spec, "written_edge_count": size if math.isfinite(size) else None,
-                   "validation": method in FORMAL and not args.legacy_sweep,
                    "planned_snapshots": planned}
             if error:
                 initial = {"status": "failed", "reason": "slice manifest: " + error}
@@ -151,32 +146,24 @@ def _read_result(job, stage, run):
             "worker status={}, exit={}".format(result["status"], run.get("returncode")))
     # An initialization failure or timeout can predate resolving the checkpoint.
     if completed or status in {"complete", "no_samples"}:
-        model_fields = ("checkpoint", "zebra_dataset", "config")
+        model_fields = ("checkpoint", "config")
         if any(result.get(key) != job.get(key) for key in model_fields):
             raise ValueError("worker summary does not match the pinned model")
-        if job["validation"]:
-            from scripts.baseline_calibration import calibration_path, file_hash
-            digest = file_hash(calibration_path(job))
-            if (not result.get("threshold_calibrated") or result.get("calibration_sha256") != digest
-                    or (stage == "community" and job["sweep"]["calibration_sha256"] != digest)):
-                raise ValueError("validation calibration missing or changed")
-            stage_result.update(calibration_sha256=digest, threshold=result["threshold"],
-                                validation_f1=_score(result["validation_f1"]),
-                                coefficient=result.get("lambda"))
-        if stage == "sweep" and not job["validation"] and (result.get("thresholds") != list(THRESHOLDS)
-                                 or result.get("pairs_per_class") != PAIRS_PER_CLASS):
-            raise ValueError("sweep thresholds or pair budget differ from the plan")
+        from scripts.baseline_calibration import calibration_path, file_hash
+        digest = file_hash(calibration_path(job))
+        if (not result.get("threshold_calibrated") or result.get("calibration_sha256") != digest
+                or (stage == "community" and job["sweep"]["calibration_sha256"] != digest)):
+            raise ValueError("validation calibration missing or changed")
+        stage_result.update(calibration_sha256=digest, threshold=result["threshold"],
+                            validation_f1=_score(result["validation_f1"]),
+                            coefficient=result.get("lambda"))
         if stage == "community" and result.get("threshold") != job["selected_threshold"]:
             raise ValueError("community threshold differs from the sweep selection")
     if completed:
-        if stage == "sweep" and job["validation"]:
+        if stage == "sweep":
+            if result.get("pairs_per_class") != PAIRS_PER_CLASS:
+                raise ValueError("pair budget differs from the plan")
             stage_result["test_f1"] = _score(result["overall"]["mean_sampled_full_graph_edge_f1"])
-        elif stage == "sweep":
-            by_threshold = result["overall"]["by_threshold"]
-            stage_result["f1_by_threshold"] = {
-                str(t): _score(by_threshold[str(t)]["mean_sampled_full_graph_edge_f1"])
-                for t in THRESHOLDS
-            }
         else:
             stage_result.update(point_f1=_score(result["overall"]["mean_f1"]),
                                 edge_f1=_score(result["overall"]["mean_edge_f1"]))
@@ -185,16 +172,10 @@ def _read_result(job, stage, run):
 
 def _select_threshold(job):
     sweep = job["sweep"]
-    f1 = sweep.get("f1_by_threshold")
-    if job["validation"] and "threshold" in sweep and sweep["status"] in {"complete", "timed_out"}:
+    if "threshold" in sweep and sweep["status"] in {"complete", "timed_out"}:
         job.update(selected_threshold=sweep["threshold"], threshold_source="validation",
                    validation_f1=sweep["validation_f1"], coefficient=sweep["coefficient"],
                    full_graph_edge_f1=sweep.get("test_f1"))
-    elif sweep["status"] in {"complete", "timed_out"} and f1:
-        threshold = max(TIE_ORDER, key=lambda t: f1[str(t)])
-        coverage = "complete" if sweep["completed"] == sweep["planned"] else "partial"
-        job.update(selected_threshold=threshold, threshold_source=coverage,
-                   full_graph_edge_f1=f1[str(threshold)])
     elif job["community"]["status"] == "pending":
         job["community"] = {"status": "skipped_no_threshold",
                             "reason": "no usable completed sweep snapshots"}
@@ -247,11 +228,9 @@ def _persist(output, state):
         common = dict(dataset=job["dataset"], method=job["method"],
                       sweep_status=sweep["status"], completed_snapshots=sweep.get("completed"),
                       planned_snapshots=job["planned_snapshots"])
-        for threshold in ([job.get("selected_threshold")] if job["validation"] else THRESHOLDS):
-            thresholds.append({**common, "threshold": threshold,
-                               "lambda": job.get("coefficient"), "validation_f1": job.get("validation_f1"),
-                               "full_graph_edge_f1": (job.get("full_graph_edge_f1") if job["validation"]
-                                                      else sweep.get("f1_by_threshold", {}).get(str(threshold)))})
+        thresholds.append({**common, "threshold": job.get("selected_threshold"),
+                           "lambda": job.get("coefficient"), "validation_f1": job.get("validation_f1"),
+                           "full_graph_edge_f1": job.get("full_graph_edge_f1")})
         comparison.append({
             **common, "selected_threshold": job.get("selected_threshold"),
             "threshold_source": job.get("threshold_source"),
@@ -284,19 +263,13 @@ def _evaluate(output, state, job, stage):
     if options["smoke_batch"]:
         command.extend(["--max-samples", "1" if stage == "sweep" else "10"])
     if stage == "sweep":
-        command.extend(["--full-graph-edge-f1", "--pairs-per-class", str(PAIRS_PER_CLASS)])
-        if job["validation"]:
-            command.append("--calibrate")
-        else:
-            command.extend(["--thresholds", *map(str, THRESHOLDS)])
-    elif not job["validation"]:
-        command.extend(["--threshold", str(job["selected_threshold"])])
+        command.extend(["--full-graph-edge-f1", "--pairs-per-class", str(PAIRS_PER_CLASS),
+                        "--calibrate"])
     run = {"status": "running", "summary": str(stage_dir / "summary.json"),
            "log": str(log), "command": command}
     job[stage] = run
     evaluator._write_json(output / "summary.json", state)
     env = os.environ.copy()
-    env.pop("CORENESS_SWIFT_EVAL", None)
     started = time.perf_counter()
     try:
         if _fingerprints(job["input_files"]) != job["input_files"]:
@@ -368,9 +341,7 @@ def main(argv=None):
     parser.add_argument("--datasets", nargs="+", choices=tuple(evaluator.DATASETS),
                         default=list(evaluator.FORMAL_DATASETS))
     parser.add_argument("--methods", nargs="+", type=str.lower,
-                        choices=AVAILABLE, default=list(METHODS))
-    parser.add_argument("--legacy-sweep", action="store_true",
-                        help="reproduction only: use the old test-window threshold search")
+                        choices=METHODS, default=list(METHODS))
     parser.add_argument("--smoke-batch", type=Path,
                         help="pin isolated one-epoch checkpoints; test one snapshot and ten queries")
     parser.add_argument("--device", default="cuda:0")
@@ -381,8 +352,6 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true",
                         help="print the ordered plan without creating results or running models")
     args = parser.parse_args(argv)
-    if args.legacy_sweep and "eagle_hybrid" in args.methods:
-        parser.error("eagle_hybrid has no legacy sweep; specify legacy methods explicitly")
     if args.threads < 1:
         parser.error("threads must be positive")
     options = _options(args)

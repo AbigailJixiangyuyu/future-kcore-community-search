@@ -1,6 +1,5 @@
 """Trainable hybrid TCS + T-PPR structural coreness predictor."""
 
-from collections import deque
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -9,6 +8,14 @@ from torch import nn
 from torch.nn import functional as F
 
 from methods.h_index_representation import DEFAULT_STRUCTURE_ORDER, MAX_STRUCTURE_ORDER
+
+
+ORDINAL_OBJECTIVE = "hybrid_cumulative_ordinal_bce"
+CHECKPOINT_ARCHITECTURE = {
+    "output_head_type": "linear",
+    "structure_pooling": "b",
+    "fusion_type": "concat",
+}
 
 
 def cumulative_ordinal_targets(labels, kmax):
@@ -332,144 +339,34 @@ class HybridCorenessPredictor(nn.Module):
         return (self.ordinal_logits(self(*inputs)) > 0.0).sum(dim=1)
 
 
+def validate_feature_config(features):
+    if features.get("structure_time_reference") != "current_observed_snapshot":
+        raise ValueError("checkpoint structure times must use current_observed_snapshot")
+    if features.get("numeric_dtype") != "float32":
+        raise ValueError("checkpoint features must use numeric_dtype=float32")
+
+
 def load_hybrid_coreness_model(checkpoint_path, device="cpu"):
-    """Load a model checkpoint written by ``training.ours``."""
+    """Load only the current ``training.ours`` checkpoint format."""
     checkpoint = torch.load(checkpoint_path, map_location=device)
-    objective = checkpoint.get("objective", {})
-    if objective.get("name") not in (
-        "token_tied_cumulative_ordinal_bce", "hybrid_cumulative_ordinal_bce",
-    ):
-        raise ValueError(
-            "checkpoint does not use the current hybrid ordinal model; retrain it"
-        )
+    if checkpoint.get("objective", {}).get("name") != ORDINAL_OBJECTIVE:
+        raise ValueError(f"checkpoint objective must be {ORDINAL_OBJECTIVE}")
+    validate_feature_config(checkpoint.get("feature_config", {}))
     model_config = dict(checkpoint["model_config"])
-    checkpoint_fusion = model_config.pop("fusion_type", None)
-    if model_config.pop("fusion_ffn_type", "mlp") != "mlp" or any(
-        name.startswith("fusion_blocks.") and ".ffn." in name
-        for name in checkpoint["state_dict"]
-    ):
-        raise ValueError(
-            "SwiGLU fusion blocks have been retired; use an MLP checkpoint or retrain."
-        )
-    checkpoint_pooling = model_config.pop("structure_pooling", "both")
-    if model_config.pop("history_encoder_type", "gru") != "gru" or any(
-        name.startswith(("history_encoder.blocks.", "history_encoder.input_projection.",
-                         "history_encoder.norm."))
-        for name in checkpoint["state_dict"]
-    ):
-        raise ValueError(
-            "Transformer history encoders have been retired; use a GRU checkpoint "
-            "or retrain."
-        )
-    model_config.pop("history_attention_heads", None)
-    model_config.pop("history_transformer_layers", None)
-    if model_config.pop("history_structure", False) or any(
-        name.startswith("history_input_projection.")
-        for name in checkpoint["state_dict"]
-    ):
-        raise ValueError(
-            "Structure-history inputs have been retired; use a coreness-only "
-            "checkpoint or retrain."
-        )
-    # Checkpoints predating independent output heads always used tied weights.
-    checkpoint_head = model_config.pop("output_head_type", "tied")
-    legacy_lag = model_config.pop("use_lag", False)
-    if legacy_lag or "lag_table" in checkpoint["state_dict"]:
-        raise ValueError(
-            "Lag embeddings have been retired; select a no-Lag checkpoint "
-            "or retrain. Lag weights cannot be silently discarded."
-        )
-    if checkpoint["state_dict"]["coreness_table"].shape[0] == model_config["kmax"] + 2:
-        raise ValueError(
-            "This checkpoint uses a separate ABSENT embedding; missing history "
-            "now uses coreness zero. Retrain the model with the current code."
-        )
-    if checkpoint_head != "linear" or "output_bias" in checkpoint["state_dict"]:
-        raise ValueError(
-            "Tied output heads have been retired; use an explicitly marked "
-            "linear checkpoint or retrain. Missing output-head metadata denotes "
-            "a legacy tied checkpoint."
-        )
-    model = HybridCorenessPredictor(**model_config)
-    state_dict = dict(checkpoint["state_dict"])
-    if checkpoint_fusion not in (None, "concat") or (
-        state_dict["fusion_projection.0.weight"].shape[1]
-        != model.fusion_projection[0].in_features
-    ):
-        raise ValueError(
-            "Four-term interaction fusion has been retired; use a concat "
-            "[Q,S] checkpoint or retrain."
-        )
-    if state_dict["structure_token_encoder.0.weight"].shape[1] == (
-        model.structure_token_encoder[0].in_features + 1
-    ):
-        raise ValueError(
-            "This checkpoint uses T-PPR weight as a structure token input; "
-            "retrain with the current aggregation-only weight design."
-        )
-    if checkpoint_pooling != "b":
-        raise ValueError(
-            "Path A and dual-path pooling have been retired; use a path B "
-            "checkpoint or retrain. Missing pooling metadata denotes a legacy "
-            "dual-path checkpoint."
-        )
-    legacy_order = state_dict.pop("structure_order_table", None)
-    if legacy_order is not None:
-        # Fixed group offsets precede a biased linear layer, so fold them
-        # into its bias without changing the checkpoint's inference function.
-        expected_shape = (model.order, model.h_index_bucket_table.shape[1])
-        if tuple(legacy_order.shape) != expected_shape:
-            raise ValueError("checkpoint structure_order_table has an invalid shape")
-        weight = state_dict["structure_token_encoder.0.weight"]
-        state_dict["structure_token_encoder.0.bias"] = (
-            state_dict["structure_token_encoder.0.bias"]
-            + weight[:, :legacy_order.numel()] @ legacy_order.reshape(-1)
-        )
-    if checkpoint.get("feature_config", {}).get("structure_time_reference") != (
-        "current_observed_snapshot"
-    ):
-        raise ValueError(
-            "checkpoint uses historical or unspecified structure times; retrain "
-            "with current_observed_snapshot structures"
-        )
-    model.load_state_dict(state_dict)
+    for key, expected in CHECKPOINT_ARCHITECTURE.items():
+        if model_config.pop(key, None) != expected:
+            raise ValueError(f"incompatible checkpoint: expected {key}={expected!r}")
+    state_dict = checkpoint["state_dict"]
+    if any(tensor.dtype != torch.float32 for tensor in state_dict.values()):
+        raise ValueError("checkpoint weights must use float32")
+    try:
+        model = HybridCorenessPredictor(**model_config)
+        model.load_state_dict(state_dict, strict=True)
+    except (TypeError, RuntimeError) as error:
+        raise ValueError(f"incompatible checkpoint parameters: {error}") from error
     model.to(device)
     model.eval()
     return model, checkpoint
-
-
-def predict_coreness_map(model, feature_arrays, batch_size=512, device=None):
-    """Predict a ``node -> next coreness`` mapping from prepared arrays."""
-    if batch_size <= 0:
-        raise ValueError("batch_size must be positive")
-    sample_count = len(feature_arrays["nodes"])
-    if device is None:
-        device = next(model.parameters()).device
-    device = torch.device(device)
-    predictions = []
-    model.eval()
-    with torch.no_grad():
-        for start in range(0, sample_count, batch_size):
-            end = min(start + batch_size, sample_count)
-            inputs = [
-                torch.from_numpy(feature_arrays[name][start:end]).to(device)
-                for name in (
-                    "temporal",
-                    "core_history",
-                    "neighbor_structures",
-                    "time_deltas",
-                    "weights",
-                    "mask",
-                )
-            ]
-            predictions.append(model.predict_coreness(*inputs).cpu().numpy())
-    if not predictions:
-        return {}
-    values = np.concatenate(predictions)
-    return {
-        int(node): int(coreness)
-        for node, coreness in zip(feature_arrays["nodes"], values)
-    }
 
 
 def predict_coreness_indexed_map(
@@ -487,26 +384,10 @@ def predict_coreness_indexed_map(
     if not len(requested):
         return {}
 
-    node_rows = feature_table.get("node_rows")
-    if node_rows is None:
-        table_nodes = feature_table["nodes"]
-        rows = np.searchsorted(table_nodes, requested)
-        if (
-            np.any(rows >= len(table_nodes))
-            or not np.array_equal(table_nodes[rows], requested)
-        ):
-            raise KeyError("requested nodes are missing from the feature table")
-    else:
-        try:
-            rows = np.fromiter(
-                (node_rows[int(node)] for node in requested),
-                dtype=np.int64,
-                count=len(requested),
-            )
-        except KeyError as error:
-            raise KeyError(
-                "requested nodes are missing from the feature table"
-            ) from error
+    table_nodes = feature_table["nodes"]
+    rows = np.searchsorted(table_nodes, requested)
+    if np.any(rows >= len(table_nodes)) or not np.array_equal(table_nodes[rows], requested):
+        raise KeyError("requested nodes are missing from the feature table")
     if device is None:
         device = next(model.parameters()).device
     device = torch.device(device)
@@ -518,16 +399,13 @@ def predict_coreness_indexed_map(
             end = min(start + batch_size, len(requested))
             batch_rows = rows[start:end]
             structure_indices = feature_table["structure_indices"][batch_rows]
-            structure_values = getattr(
-                structure_table, "values", structure_table
-            )
             inputs = [
                 torch.from_numpy(feature_table["temporal"][batch_rows]).to(device),
                 torch.from_numpy(
                     feature_table["core_history"][batch_rows]
                 ).to(device),
                 torch.from_numpy(
-                    np.asarray(structure_values[structure_indices])
+                    structure_table.values[structure_indices]
                 ).to(device),
                 torch.from_numpy(
                     feature_table["time_deltas"][batch_rows]
@@ -620,39 +498,3 @@ def layered_threshold_bfs(q, k, adjacency, predict_batch):
     return LayeredCommunityResult(
         frozenset(community), predicted, layers, len(predicted)
     )
-
-
-def community_from_predicted_coreness(q, k, t, predicted_coreness, snapshots):
-    """Return q's threshold-connected component in the cumulative graph.
-
-    ``predicted_coreness`` maps every candidate node to its predicted coreness
-    in ``G_(t+1)``. Connectivity is evaluated on the cumulative union graph
-    observed through ``G_t``.
-    """
-    if not isinstance(t, int) or t < 0 or t >= len(snapshots):
-        raise IndexError("t is outside the snapshot range")
-    if k <= 0:
-        raise ValueError("k must be positive")
-    if predicted_coreness.get(q, 0) < k:
-        return frozenset()
-
-    eligible = {
-        node for node, coreness in predicted_coreness.items() if coreness >= k
-    }
-    adjacency = {node: set() for node in eligible}
-    for snapshot in snapshots[:t + 1]:
-        for edge in snapshot["edge_list"]:
-            u, v = edge[0], edge[1]
-            if u in eligible and v in eligible and u != v:
-                adjacency[u].add(v)
-                adjacency[v].add(u)
-
-    visited = {q}
-    queue = deque([q])
-    while queue:
-        node = queue.popleft()
-        for neighbor in adjacency.get(node, ()):
-            if neighbor not in visited:
-                visited.add(neighbor)
-                queue.append(neighbor)
-    return frozenset(visited)

@@ -30,7 +30,7 @@ def build_parser():
     parser.add_argument("--datasets", nargs="+", choices=tuple(evaluator.DATASETS),
                         default=list(evaluator.FORMAL_DATASETS))
     parser.add_argument("--methods", nargs="+", type=str.lower,
-                        choices=evaluator.ALL_METHODS)
+                        choices=evaluator.METHODS)
     parser.add_argument("--output-dir", type=Path, help="new/empty batch result directory")
     parser.add_argument("--dry-run", action="store_true",
                         help="print checkpoint plan without running queries or creating output")
@@ -41,8 +41,6 @@ def build_parser():
     parser.add_argument("--seed", type=int, default=42)
     cutoffs = parser.add_mutually_exclusive_group()
     cutoffs.add_argument("--threshold", type=float)
-    cutoffs.add_argument("--thresholds", nargs="+", type=float,
-                         help="with --full-graph-edge-f1, evaluate all cutoffs from one set of scores")
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--start-t", type=int)
     parser.add_argument("--max-samples", type=int,
@@ -76,7 +74,7 @@ def metrics_protocol(args):
 
 def _matching_calibration(args, result):
     if (args.candidate_edge_f1_from or result["method"] not in evaluator.FORMAL
-            or args.threshold is not None or args.thresholds is not None):
+            or args.threshold is not None):
         return True
     from scripts.baseline_calibration import calibration_path, file_hash, read_calibration
     spec = evaluator.resolve_spec(result["dataset"], result["method"])
@@ -102,11 +100,9 @@ def plan_jobs(args):
         if state["evaluation_options"].get("candidate_edge_f1_from") != source_path:
             raise ValueError("resume must preserve the candidate edge F1 reference batch")
         if not reference_path:
-            for name in ("start_t", "max_samples", "seed", "pairs_per_class", "thresholds"):
+            for name in ("start_t", "max_samples", "seed", "pairs_per_class", "threshold"):
                 if state["evaluation_options"].get(name) != getattr(args, name):
                     raise ValueError("resume must preserve evaluation option: " + name)
-            if args.thresholds is None and state["evaluation_options"].get("threshold") != args.threshold:
-                raise ValueError("resume must preserve evaluation option: threshold")
         previous = {(job["dataset"], job["method"]): job for job in state["jobs"]}
     jobs = []
     for dataset in args.datasets:
@@ -141,8 +137,6 @@ def plan_jobs(args):
                 job["metrics_protocol"] = protocol
             if args.pairs_per_class is not None:
                 job["pairs_per_class"] = args.pairs_per_class
-            if args.thresholds is not None:
-                job["thresholds"] = args.thresholds
             if not spec["checkpoint"]:
                 job["reason"] = "no existing checkpoint found"
             jobs.append(job)
@@ -154,10 +148,7 @@ def _state(args, jobs):
         "device", "threads", "seed", "batch_size", "start_t", "max_samples",
         "timeout_seconds",
     )}
-    if args.thresholds is None:
-        options["threshold"] = args.threshold
-    else:
-        options["thresholds"] = args.thresholds
+    options["threshold"] = args.threshold
     if args.candidate_edge_f1_from:
         options = {
             "candidate_edge_f1_from": str(args.candidate_edge_f1_from.resolve()),
@@ -211,11 +202,7 @@ def evaluation_command(args, job, output):
         if args.full_graph_edge_f1:
             command.append("--full-graph-edge-f1")
         names = ("device", "threads", "seed", "batch_size", "start_t", "max_samples",
-                 "timeout_seconds", "pairs_per_class")
-        if args.thresholds is None:
-            names += ("threshold",)
-        else:
-            command.extend(["--thresholds", *map(str, args.thresholds)])
+                 "timeout_seconds", "pairs_per_class", "threshold")
     for name in names:
         value = getattr(args, name)
         if value is not None:
@@ -246,14 +233,12 @@ def _result(job, summary_path, *, exceeded, timeout_seconds, wall_s):
             result.get("metrics_protocol") != job["metrics_protocol"]
             or result.get("checkpoint") != job["checkpoint"]
             or result.get("pairs_per_class") != job.get("pairs_per_class")
-            or result.get("thresholds") != job.get("thresholds")
         ):
             raise ValueError("full graph edge F1 summary does not match the planned evaluation")
     elif exceeded and job.get("community_reference"):
         result = candidate_edge_f1.empty_summary(job)
     elif exceeded and full_graph:
-        result = full_graph_edge_f1.empty_summary(job, pairs_per_class=job.get("pairs_per_class"),
-                                                  thresholds=job.get("thresholds"))
+        result = full_graph_edge_f1.empty_summary(job, pairs_per_class=job.get("pairs_per_class"))
     elif exceeded:
         result = {"dataset": job["dataset"], "method": job["method"],
                   "metrics_protocol": evaluator.METRICS_PROTOCOL,
@@ -286,8 +271,6 @@ def run_batch(args, jobs):
         output, state["planned_evaluations"], state["reused_evaluations"],
         state["skipped_missing_models"], args.timeout_seconds), flush=True)
     env = dict(os.environ, PYTHONUNBUFFERED="1")
-    # The evaluator re-enters the SWIFT runtime itself when needed.
-    env.pop("CORENESS_SWIFT_EVAL", None)
     for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMBA_NUM_THREADS"):
         env[name] = str(args.threads)
     interrupted = False
@@ -360,9 +343,9 @@ def main(argv=None):
     if len(set(args.datasets)) != len(args.datasets) or len(set(methods)) != len(methods):
         parser.error("dataset and method selections must not contain duplicates")
     if args.candidate_edge_f1_from and "ours" in methods:
-        parser.error("candidate-edge-f1-from supports the five baselines")
+        parser.error("candidate-edge-f1-from supports baselines only")
     if args.full_graph_edge_f1 and "ours" in methods:
-        parser.error("full-graph-edge-f1 supports the five link prediction baselines")
+        parser.error("full-graph-edge-f1 supports baselines only")
     if args.pairs_per_class is not None and (not args.full_graph_edge_f1 or args.pairs_per_class < 1):
         parser.error("pairs-per-class must be positive and requires --full-graph-edge-f1")
     if args.threads < 1 or (args.batch_size is not None and args.batch_size < 1):
@@ -373,11 +356,6 @@ def main(argv=None):
         return math.isfinite(value) and value >= 0 and (args.methods == ["eagle_hybrid"] or value <= 1)
     if args.threshold is not None and not valid(args.threshold):
         parser.error("invalid threshold for selected models")
-    if args.thresholds is not None:
-        if not args.full_graph_edge_f1:
-            parser.error("thresholds requires --full-graph-edge-f1")
-        if len(set(args.thresholds)) != len(args.thresholds) or not all(map(valid, args.thresholds)):
-            parser.error("thresholds must be unique and valid for selected models")
     if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:
         parser.error("timeout-seconds must be positive and finite")
     try:

@@ -49,7 +49,7 @@ def load_reference_jobs(path):
         for name in ("slices_dir", "snapshot_count", "start_t", "max_samples", "threshold",
                      "seed", "threads", "inference_batch_size", "device"):
             spec[name] = result[name]
-        for name in ("config", "zebra_dataset", "lambda", "calibration_sha256"):
+        for name in ("config", "lambda", "calibration_sha256"):
             if name in result:
                 spec[name] = result[name]
 

@@ -17,6 +17,8 @@ from datasets.coreness_prediction_builder import (
 )
 from datasets.dataset_builder import build_snapshots
 from methods.hybrid_coreness import (
+    CHECKPOINT_ARCHITECTURE,
+    ORDINAL_OBJECTIVE,
     HybridCorenessPredictor,
     cumulative_ordinal_targets,
 )
@@ -204,13 +206,10 @@ def train(args):
     output_path.parent.mkdir(parents=True, exist_ok=True)
     checkpoint = {
         "state_dict": {key: value.cpu() for key, value in model.state_dict().items()},
-        "model_config": dict(
-            model_config, structure_pooling="b", fusion_type="concat",
-            output_head_type="linear",
-        ),
+        "model_config": {**model_config, **CHECKPOINT_ARCHITECTURE},
         "feature_config": feature_config,
         "objective": {
-            "name": "hybrid_cumulative_ordinal_bce",
+            "name": ORDINAL_OBJECTIVE,
             "thresholds": list(range(1, kmax + 1)),
             "decision_logit": 0.0,
             "monotone": True,

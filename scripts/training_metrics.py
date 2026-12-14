@@ -23,8 +23,7 @@ def training_time_metrics(spec):
         if not isinstance(record, dict):
             raise ValueError("training record must be a JSON object")
         if spec["method"] == "ours":
-            record = record.get("jobs", {}).get(spec["dataset"]) or record.get(
-                "runs", {}).get(spec["dataset"])
+            record = record.get("jobs", {}).get(spec["dataset"])
             if not record:
                 raise ValueError("dataset missing from training record")
         elif (record.get("dataset") != spec["dataset"]
@@ -33,8 +32,8 @@ def training_time_metrics(spec):
         if record.get("checkpoint") and Path(record["checkpoint"]).resolve() != checkpoint:
             raise ValueError("training record checkpoint mismatch")
         result["training_status"] = record.get("status")
-        started = record.get("started_at") or record.get("started")
-        finished = record.get("finished_at") or record.get("finished")
+        started = record.get("started_at")
+        finished = record.get("finished_at")
         if not isinstance(started, str) or not isinstance(finished, str):
             raise ValueError("training start or finish time missing")
         start = datetime.fromisoformat(started.replace("Z", "+00:00"))

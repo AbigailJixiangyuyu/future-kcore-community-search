@@ -51,47 +51,33 @@ def _undirected_edges(edges):
     return {(min(u, v), max(u, v)) for u, v, *_ in edges if u != v}
 
 
-def _evaluate_batches(nodes, truth, score_pairs, batches, *, threshold, strict,
-                      thresholds=None, sampled=False):
+def _evaluate_batches(nodes, truth, score_pairs, batches, *, threshold, sampled=False):
     import numpy as np
 
-    cutoffs = [threshold] if thresholds is None else thresholds
-    predicted = dict.fromkeys(cutoffs, 0)
-    overlap = dict.fromkeys(cutoffs, 0)
-    scored = 0
+    predicted = overlap = scored = 0
     for pairs in batches:
         scores = np.asarray(score_pairs(pairs))
         if scores.shape != (len(pairs),) or not np.isfinite(scores).all():
             raise ValueError("link scorer must return one finite score per pair")
         scored += len(pairs)
-        for cutoff in cutoffs:
-            selected = pairs[scores > cutoff if strict else scores >= cutoff]
-            predicted[cutoff] += len(selected)
-            overlap[cutoff] += sum((u, v) in truth for u, v in nodes[selected].tolist())
+        selected = pairs[scores >= threshold]
+        predicted += len(selected)
+        overlap += sum((u, v) in truth for u, v in nodes[selected].tolist())
 
     metric = "sampled_full_graph_edge_f1" if sampled else "full_graph_edge_f1"
-    common = {"observed_nodes": len(nodes), "scored_pairs": scored, "truth_edges": len(truth)}
-    by_threshold = {}
-    for cutoff in cutoffs:
-        tp = overlap[cutoff]
-        denominator = predicted[cutoff] + len(truth)
-        metrics = {"predicted_edges": predicted[cutoff], "true_positives": tp,
-                   metric: 2.0 * tp / denominator if denominator else 1.0}
-        if sampled:
-            metrics.update(false_positives=predicted[cutoff] - tp,
-                           false_negatives=len(truth) - tp)
-        by_threshold[str(cutoff)] = metrics
-    if thresholds is None:
-        return {**common, **by_threshold[str(threshold)]}
-    return {**common, "by_threshold": by_threshold}
+    denominator = predicted + len(truth)
+    metrics = {"observed_nodes": len(nodes), "scored_pairs": scored, "truth_edges": len(truth),
+               "predicted_edges": predicted, "true_positives": overlap,
+               metric: 2.0 * overlap / denominator if denominator else 1.0}
+    if sampled:
+        metrics.update(false_positives=predicted - overlap, false_negatives=len(truth) - overlap)
+    return metrics
 
 
-def evaluate_snapshot(nodes, target_edges, score_pairs, *, batch_size, threshold, strict,
-                      thresholds=None):
+def evaluate_snapshot(nodes, target_edges, score_pairs, *, batch_size, threshold):
     """Accumulate exact edge-set counts from independent prediction batches."""
     return _evaluate_batches(nodes, _undirected_edges(target_edges), score_pairs,
-                             _pair_batches(len(nodes), batch_size), threshold=threshold,
-                             strict=strict, thresholds=thresholds)
+                             _pair_batches(len(nodes), batch_size), threshold=threshold)
 
 
 def _sample_unlinked(nodes, occupied, size, rng):
@@ -148,23 +134,18 @@ def sample_pairs(nodes, target_edges, history, pairs_per_class, rng, *, allow_sm
 
 
 def evaluate_sampled_snapshot(nodes, target_edges, history, score_pairs, *,
-                              pairs_per_class, rng, batch_size, threshold, strict, thresholds=None):
+                              pairs_per_class, rng, batch_size, threshold):
     pairs, positives, metadata = sample_pairs(nodes, target_edges, history, pairs_per_class, rng)
     batches = (pairs[i:i + batch_size] for i in range(0, len(pairs), batch_size))
-    metrics = _evaluate_batches(nodes, positives, score_pairs, batches, threshold=threshold,
-                                strict=strict, thresholds=thresholds, sampled=True)
+    metrics = _evaluate_batches(nodes, positives, score_pairs, batches, threshold=threshold, sampled=True)
     return {**metrics, **metadata}
 
 
-def empty_summary(spec, *, pairs_per_class=None, thresholds=None):
+def empty_summary(spec, *, pairs_per_class=None):
     overall = {"status": "no_samples", "samples": 0}
     report = {**spec, "completed_snapshots": 0, "per_snapshot": [], "overall": overall}
-    if thresholds is None:
-        metric = "sampled_full_graph_edge_f1" if pairs_per_class is not None else "full_graph_edge_f1"
-        overall["mean_" + metric] = None
-    else:
-        report["thresholds"] = thresholds
-        overall.update(by_threshold={}, best_thresholds=[])
+    metric = "sampled_full_graph_edge_f1" if pairs_per_class is not None else "full_graph_edge_f1"
+    overall["mean_" + metric] = None
     if pairs_per_class is not None:
         return {
             **report, "metrics_protocol": SAMPLED_PROTOCOL, "pairs_per_class": pairs_per_class,
@@ -181,31 +162,20 @@ def empty_summary(spec, *, pairs_per_class=None, thresholds=None):
 def run(spec, args, output, *, write_json):
     wall_start = time.perf_counter()
     summary_path = output / "summary.json"
-    strict = spec["method"] in ("eagle", "zebra")
     pairs_per_class = args.pairs_per_class
-    thresholds = args.thresholds
     metric = "sampled_full_graph_edge_f1" if pairs_per_class is not None else "full_graph_edge_f1"
-    summary = empty_summary(spec, pairs_per_class=pairs_per_class, thresholds=thresholds)
+    summary = empty_summary(spec, pairs_per_class=pairs_per_class)
     summary.update(status="running", created_at=datetime.now(timezone.utc).isoformat(),
-                   threshold_comparison=">" if strict else ">=",
+                   threshold_comparison=">=", threshold=args.threshold,
                    seed=args.seed, threads=args.threads, timeout_seconds=args.timeout_seconds,
                    timeout_scope="whole_evaluation_wall_time", truncated=False)
-    if thresholds is None:
-        summary["threshold"] = args.threshold
     records = summary["per_snapshot"]
 
     def persist():
         if records:
             overall = {"status": "complete", "samples": len(records)}
             mean_metric = "mean_" + metric
-            if thresholds is None:
-                overall[mean_metric] = math.fsum(row[metric] for row in records) / len(records)
-            else:
-                means = {str(t): math.fsum(row["by_threshold"][str(t)][metric] for row in records)
-                         / len(records) for t in thresholds}
-                highest = max(means.values())
-                overall.update(by_threshold={t: {mean_metric: value} for t, value in means.items()},
-                               best_thresholds=[t for t in thresholds if means[str(t)] == highest])
+            overall[mean_metric] = math.fsum(row[metric] for row in records) / len(records)
             summary.update(completed_snapshots=len(records), overall=overall)
         summary["wall_s"] = time.perf_counter() - wall_start
         write_json(summary_path, summary)
@@ -267,31 +237,24 @@ def run(spec, args, output, *, write_json):
                     return predictor.score_edges(nodes[pairs], target_t=t + 1,
                                                  batch_size=batch_size)
 
-                if spec["method"] == "zebra" and len(nodes) >= 2:
-                    score_pairs = predictor.pair_scorer(nodes, t)
                 target_edges = snapshots[t + 1]["edge_list"]
                 if pairs_per_class is None:
                     metrics = evaluate_snapshot(
                         nodes, target_edges, score_pairs,
-                        batch_size=batch_size, threshold=args.threshold, strict=strict,
-                        thresholds=thresholds,
+                        batch_size=batch_size, threshold=args.threshold,
                     )
                 else:
                     # Use a method-independent generator for this snapshot's sample.
                     metrics = evaluate_sampled_snapshot(
                         nodes, target_edges, history, score_pairs, pairs_per_class=pairs_per_class,
                         rng=random.Random("{}:{}".format(args.seed, t)), batch_size=batch_size,
-                        threshold=args.threshold, strict=strict, thresholds=thresholds,
+                        threshold=args.threshold,
                     )
                 if time.perf_counter() - wall_start >= args.timeout_seconds:
                     raise EvaluationTimedOut()
                 records.append({"t": t, "target_t": t + 1, **metrics})
                 persist()
-                if thresholds is None:
-                    f1 = "{:.6f}".format(metrics[metric])
-                else:
-                    f1 = " ".join("{}:{:.6f}".format(cutoff, values[metric])
-                                  for cutoff, values in metrics["by_threshold"].items())
+                f1 = "{:.6f}".format(metrics[metric])
                 print("snapshots={}/{} t={} scored_pairs={} edge_f1={}".format(
                     len(records), window["planned_snapshots"], t, metrics["scored_pairs"], f1,
                 ), flush=True)

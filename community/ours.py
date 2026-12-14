@@ -6,34 +6,26 @@ import hashlib
 import json
 import tempfile
 import time
-import warnings
-from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Union
 
 import numpy as np
 import torch
 
-from datasets.baseline_eval import (evaluation_start_t, load_test_samples,
-                                    non_empty_samples, query_set_sha256)
 from datasets.baseline_split import test_start_t
-from datasets.community_eval_builder import set_metrics
 from datasets.coreness_prediction_builder import (
     CurrentSnapshotStructureFeatureTable,
-    STRUCTURE_TIME_REFERENCE,
-    TimeSliceStructureFeatureTable,
     prepare_inference_feature_table,
 )
 from datasets.dataset_builder import load_time_slice_manifest
 from datasets.indexed_slices import logical_slice_identity
 from datasets.snapshot_store import open_snapshot_store, SnapshotStore
-from community.metrics import induced_edge_metrics
 from methods.hybrid_coreness import (
     LayeredCommunityResult,
     layered_threshold_bfs,
     load_hybrid_coreness_model,
     predict_coreness_indexed_map,
+    validate_feature_config,
 )
 from methods.t_ppr import TemporalPPR
 from methods.coreness_edge_generation import generate_predicted_edges
@@ -79,7 +71,7 @@ class HybridTimeContext:
     time: int
     adjacency: dict
     feature_table: dict
-    structure_table: Union[TimeSliceStructureFeatureTable, CurrentSnapshotStructureFeatureTable]
+    structure_table: CurrentSnapshotStructureFeatureTable
     coreness_cache: dict
     state_update_s: float
     feature_materialize_s: float
@@ -122,8 +114,6 @@ class HybridCommunityPredictor:
         self.t_ppr_index = self.t_ppr.streaming_index(
             top_l=self.feature_config["top_l"],
             # Community inference keeps exactly the Top-L state it consumes.
-            # Older checkpoints may record a wider training-time state here;
-            # model weights do not depend on that internal approximation width.
             internal_top_k=self.feature_config["top_l"],
             min_score=self.feature_config["min_probability"],
             retain_history=True,
@@ -140,11 +130,7 @@ class HybridCommunityPredictor:
         self.state_cache_identity = state_cache_identity
 
     def _validate_config(self):
-        if self.feature_config.get("structure_time_reference") != STRUCTURE_TIME_REFERENCE:
-            raise ValueError(
-                "checkpoint uses historical or unspecified structure times; "
-                "retrain with current_observed_snapshot structures"
-            )
+        validate_feature_config(self.feature_config)
         required = {
             "top_l",
             "t_ppr_internal_top_k",
@@ -584,11 +570,6 @@ def _build_predictor(args):
     model, checkpoint = load_hybrid_coreness_model(
         checkpoint_path, device=device
     )
-    if checkpoint.get("feature_config", {}).get("numeric_dtype") != "float32":
-        warnings.warn(
-            "This checkpoint predates float32 T-PPR/TCS computation. It remains "
-            "loadable, but predictions must be re-evaluated with the new inputs."
-        )
     if model.kmax != kmax:
         raise ValueError(
             "checkpoint kmax {} does not match snapshot kmax {}".format(
@@ -645,92 +626,6 @@ def _query(args):
     print(json.dumps(payload, ensure_ascii=True))
 
 
-def _edge_prediction_metrics(predicted_edges, target_snapshot, true_community):
-    """Compare generated edges with target edges induced by the true community."""
-    return induced_edge_metrics(predicted_edges, target_snapshot, true_community)
-
-
-def _aggregate(rows):
-    result = {}
-    metric_names = (
-        "precision",
-        "recall",
-        "f1",
-        "jaccard",
-        "edge_precision",
-        "edge_recall",
-        "edge_f1",
-        "edge_jaccard",
-        "size_ratio",
-        "pred_ratio",
-        "predicted_node_count",
-        "bfs_layers",
-        "elapsed_s",
-        "query_s",
-        "bfs_selection_s",
-        "edge_generation_s",
-    )
-    for k, values in sorted(rows.items()):
-        result[k] = {
-            name: float(np.mean([row[name] for row in values], dtype=np.float32))
-            for name in metric_names
-        }
-        result[k]["samples"] = len(values)
-        lowered_valid = [
-            row for row in values if row["case3_lowered_node_ratio"] is not None
-        ]
-        result[k]["core_ratio_valid_samples"] = len(lowered_valid)
-        result[k]["core_ratio_empty_samples"] = len(values) - len(lowered_valid)
-        result[k]["case3_lowered_node_count"] = sum(
-            row["case3_lowered_node_count"] for row in values
-        )
-        result[k]["case3_lowered_node_ratio"] = (
-            float(np.mean([row["case3_lowered_node_ratio"] for row in lowered_valid], dtype=np.float32))
-            if lowered_valid else None
-        )
-        valid = [row for row in values if row["edge_case1_ratio"] is not None]
-        result[k]["edge_ratio_valid_samples"] = len(valid)
-        result[k]["edge_ratio_empty_samples"] = len(values) - len(valid)
-        for i in (1, 2, 3):
-            result[k][f"edge_case{i}_count"] = sum(
-                row[f"edge_case{i}_count"] for row in values
-            )
-            result[k][f"edge_case{i}_ratio"] = (
-                float(np.mean([row[f"edge_case{i}_ratio"] for row in valid], dtype=np.float32))
-                if valid else None
-            )
-    return result
-
-
-def _edge_aggregate_summary(per_k):
-    """Equal-weight valid K means, with separate cumulative audit counts."""
-    summary = {
-        name: sum(row[name] for row in per_k.values())
-        for name in (
-            "edge_ratio_valid_samples", "edge_ratio_empty_samples",
-            "core_ratio_valid_samples", "core_ratio_empty_samples",
-            "case3_lowered_node_count",
-        )
-    }
-    lowered_valid = [row for row in per_k.values()
-                     if row["core_ratio_valid_samples"] > 0]
-    summary["case3_lowered_node_ratio"] = (
-        float(np.mean([row["case3_lowered_node_ratio"] for row in lowered_valid], dtype=np.float32))
-        if lowered_valid else None
-    )
-    valid = [row for row in per_k.values()
-             if row["edge_ratio_valid_samples"] > 0]
-    for i in (1, 2, 3):
-        summary[f"edge_case{i}_count"] = sum(
-            row[f"edge_case{i}_count"] for row in per_k.values()
-        )
-        summary[f"edge_case{i}_ratio"] = (
-            float(np.mean([row[f"edge_case{i}_ratio"] for row in valid], dtype=np.float32))
-            if valid else None
-        )
-    return summary
-
-
 def _build_state_cache(args):
     predictor, _ = _build_predictor(args)
     cache_time = (
@@ -752,187 +647,6 @@ def _build_state_cache(args):
         "wall_s": time.perf_counter() - started,
     }
     print(json.dumps(payload, indent=2, sort_keys=True), flush=True)
-
-
-def _evaluate(args, *, predictor_builder=None, metadata=None):
-    wall_start = time.perf_counter()
-    predictor, total_nodes = (predictor_builder or _build_predictor)(args)
-    load_s = time.perf_counter() - wall_start
-    sample_started = time.perf_counter()
-    manifest = load_time_slice_manifest(args.slices_dir)
-    dataset_name = manifest["dataset"]
-    start_t = (evaluation_start_t(len(predictor.snapshots))
-               if args.start_t is None else args.start_t)
-    if not 0 <= start_t < len(predictor.snapshots) - 1:
-        raise ValueError("start_t must have a next snapshot")
-    samples = load_test_samples(args.slices_dir, len(predictor.snapshots))
-    samples = non_empty_samples(sample for sample in samples if sample["t"] >= start_t)
-    if args.max_samples is not None:
-        samples = samples[:args.max_samples]
-
-    samples_by_t = defaultdict(list)
-    for sample in samples:
-        samples_by_t[sample["t"]].append(sample)
-
-    rows = defaultdict(list)
-    sample_prepare_s = time.perf_counter() - sample_started
-    total_examined_nodes = 0
-    total_unique_predictions = 0
-    total_state_update_s = 0.0
-    total_feature_materialize_s = 0.0
-    total_query_s = 0.0
-    total_edge_generation_s = 0.0
-    total_prepare_s = 0.0
-    total_bfs_s = 0.0
-    metric_s = 0.0
-    for t, time_samples in sorted(samples_by_t.items()):
-        context, preparation = prepare_timed_context(predictor, t)
-        total_prepare_s += preparation["prepare_s"]
-        query_s = 0.0
-        predicted_at_time = 0
-        new_predictions_at_time = 0
-        for sample in time_samples:
-            started = time.perf_counter()
-            prediction = predictor.predict(
-                sample["query"], sample["k"], sample["t"], context=context
-            )
-            edge_started = time.perf_counter()
-            bfs_selection_s = edge_started - started
-            total_bfs_s += bfs_selection_s
-            generated = predictor.generate_edges(
-                t, prediction.community, sample["k"], context=context
-            )
-            edge_generation_s = time.perf_counter() - edge_started
-            total_edge_generation_s += edge_generation_s
-            elapsed = bfs_selection_s + edge_generation_s
-            query_s += elapsed
-            predicted_at_time += prediction.predicted_node_count
-            new_predictions_at_time += prediction.newly_predicted_node_count
-            metric_started = time.perf_counter()
-            metrics = set_metrics(prediction.community, sample["community"])
-            edge_metrics = _edge_prediction_metrics(
-                generated.edges, predictor.snapshots[t + 1], sample["community"]
-            )
-            rows[sample["k"]].append({
-                **metrics,
-                **edge_metrics,
-                "size_ratio": len(prediction.community) / len(sample["community"]),
-                "pred_ratio": len(prediction.community) / total_nodes * 100,
-                "predicted_node_count": prediction.predicted_node_count,
-                "bfs_layers": prediction.bfs_layers,
-                "elapsed_s": elapsed,
-                "query_s": elapsed,
-                "bfs_selection_s": bfs_selection_s,
-                "edge_generation_s": edge_generation_s,
-                **generated.edge_metrics(),
-                **generated.core_reduction_metrics(),
-            })
-            metric_s += time.perf_counter() - metric_started
-        print(
-            "t={} samples={} examined_nodes={} new_predictions={} "
-            "cache_hits={} nodes={} structures={} state_update_s={:.3f} "
-            "feature_materialize_s={:.3f} query_s={:.3f}".format(
-                t,
-                len(time_samples),
-                predicted_at_time,
-                new_predictions_at_time,
-                predicted_at_time - new_predictions_at_time,
-                len(context.feature_table["nodes"]),
-                len(context.structure_table),
-                context.state_update_s,
-                context.feature_materialize_s,
-                query_s,
-            ),
-            flush=True,
-        )
-        total_examined_nodes += predicted_at_time
-        total_unique_predictions += new_predictions_at_time
-        total_state_update_s += preparation["state_update_s"]
-        total_feature_materialize_s += preparation["feature_materialize_s"]
-        total_query_s += query_s
-        if isinstance(predictor.snapshots, SnapshotStore):
-            # Future truth is evaluation-only; do not retain it between slices.
-            predictor.snapshots.retain_for_prediction(
-                t, predictor.model.core_lookback
-            )
-            predictor.snapshots.release_payloads()
-
-    per_k = _aggregate(rows)
-    macro = {}
-    if per_k:
-        for name in (
-            "precision",
-            "recall",
-            "f1",
-            "jaccard",
-            "edge_precision",
-            "edge_recall",
-            "edge_f1",
-            "edge_jaccard",
-            "size_ratio",
-            "pred_ratio",
-            "predicted_node_count",
-            "bfs_layers",
-            "elapsed_s",
-            "query_s",
-            "bfs_selection_s",
-            "edge_generation_s",
-        ):
-            macro[name] = float(np.mean([
-                result[name] for result in per_k.values()
-            ], dtype=np.float32))
-    edge_summary = _edge_aggregate_summary(per_k)
-    macro.update({name: value for name, value in edge_summary.items()
-                  if name.endswith("_ratio")})
-    payload = {
-        **(metadata or {}),
-        **TIMING_SCHEMA,
-        "prediction_scope": "nodes_and_edges",
-        "cache_policy": "shared_time_features_coreness_and_tppr_scores",
-        "load_s": load_s,
-        "sample_prepare_s": sample_prepare_s,
-        "metric_s": metric_s,
-        "prepare_s": total_prepare_s,
-        "bfs_selection_s": total_bfs_s,
-        "prediction_total_s": total_prepare_s + total_query_s,
-        "elapsed_s": total_query_s,
-        "amortized_prediction_s": (
-            (total_prepare_s + total_query_s) / len(samples) if samples else None
-        ),
-        **{name: value for name, value in edge_summary.items()
-           if not name.endswith("_ratio")},
-        "edge_attribution": "final_edge_latest_creation_case",
-        "edge_ratio_aggregation": "query_mean_then_valid_k_mean_excluding_edgeless",
-        "core_ratio_aggregation": "query_mean_then_valid_k_mean_excluding_empty_communities",
-        "core_ratio_denominator": "all_bfs_community_nodes",
-        "dataset": dataset_name,
-        "checkpoint": str(
-            _resolve_checkpoint_path(args.slices_dir, args.checkpoint).resolve()
-        ),
-        "start_t": start_t,
-        "samples": len(samples),
-        "sample_scope": "shared_community_eval_non_empty_only",
-        "query_set_sha256": query_set_sha256(samples),
-        "examined_node_count": total_examined_nodes,
-        "unique_predicted_node_count": total_unique_predictions,
-        "reused_prediction_count": (
-            total_examined_nodes - total_unique_predictions
-        ),
-        "state_update_s": total_state_update_s,
-        "feature_materialize_s": total_feature_materialize_s,
-        "query_s": total_query_s,
-        "edge_generation_s": total_edge_generation_s,
-        "per_k": per_k,
-        "macro": macro,
-    }
-    payload["wall_s"] = time.perf_counter() - wall_start
-    print(json.dumps(payload, indent=2, sort_keys=True))
-    if args.output:
-        output_path = Path(args.output)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n"
-        )
 
 
 def _add_common_arguments(parser):
@@ -960,13 +674,6 @@ def main():
     query_parser.add_argument("k", type=int)
     query_parser.add_argument("t", type=int)
     query_parser.set_defaults(handler=_query)
-
-    eval_parser = subparsers.add_parser("eval")
-    _add_common_arguments(eval_parser)
-    eval_parser.add_argument("--start-t", type=int, default=None)
-    eval_parser.add_argument("--max-samples", type=int, default=None)
-    eval_parser.add_argument("--output", default=None)
-    eval_parser.set_defaults(handler=_evaluate)
 
     cache_parser = subparsers.add_parser("build-state-cache")
     _add_common_arguments(cache_parser)

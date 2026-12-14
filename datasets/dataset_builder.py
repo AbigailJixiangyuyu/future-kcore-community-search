@@ -8,12 +8,8 @@ Pipeline:
         -> build_snapshots
 """
 
-import csv
 import json
-import os
 import pickle
-import tempfile
-import time
 from pathlib import Path
 
 import networkit as nk
@@ -25,7 +21,6 @@ from methods.h_index_representation import (
     STRUCTURE_DISTRIBUTION_VERSION,
     add_structure_distributions,
     compute_h_index_levels,
-    has_structure_distributions,
 )
 
 
@@ -91,34 +86,15 @@ def load_time_slice_manifest(slices_dir):
     if not isinstance(manifest["slices"], list) or not manifest["slices"]:
         raise ValueError(f"Time-slice metadata has no slices: {manifest_path}")
     storage = manifest.get("storage_format")
-    if storage == STORAGE_FORMAT:
-        validate_source(slices_dir, manifest)
-    elif storage is not None:
+    if storage != STORAGE_FORMAT:
         raise ValueError(f"Unsupported slice storage format: {storage}")
+    validate_source(slices_dir, manifest)
     return manifest
 
 
-def _load_slice_edges(slice_path):
-    """Read one standardized slice CSV without reordering or re-binning it."""
-    with slice_path.open(newline="") as slice_file:
-        reader = csv.DictReader(slice_file)
-        required_columns = {"u", "v", "ts"}
-        if reader.fieldnames is None or not required_columns.issubset(reader.fieldnames):
-            raise ValueError(f"{slice_path} must have a u,v,ts header")
-        try:
-            return [(int(row["u"]), int(row["v"])) for row in reader]
-        except (TypeError, ValueError) as error:
-            raise ValueError(f"Invalid edge in {slice_path}") from error
-
-
 def load_slice_edges(slices_dir, manifest, slice_info):
-    if manifest.get("storage_format") == STORAGE_FORMAT:
-        source = validate_source(slices_dir, manifest)
-        return list(iter_indexed_edges(source, slice_info))
-    filename = slice_info.get("file")
-    if not filename:
-        raise ValueError("Legacy slice has no file")
-    return _load_slice_edges(Path(slices_dir) / filename)
+    source = validate_source(slices_dir, manifest)
+    return list(iter_indexed_edges(source, slice_info))
 
 
 def _build_snapshot(slice_edges, *, nodes=(), include_components=True,
@@ -202,111 +178,19 @@ def _first_order_hmax(snapshot):
     return max((int(value) for value in first_order.values()), default=0)
 
 
-def _has_h_index_features(snapshot):
-    h_index_dicts = snapshot.get("h_index_dicts")
-    return (
-        isinstance(h_index_dicts, dict)
-        and all(
-            isinstance(h_index_dicts.get(order), dict)
-            for order in range(1, MAX_H_INDEX_ORDER + 1)
-        )
-    )
-
-
-def _prepare_structure_distributions(snapshots, hmax):
-    """Upgrade legacy snapshots after the dataset-wide bucket width is known."""
-    started = time.perf_counter()
-    built = 0
-    for snapshot in snapshots:
-        if not has_structure_distributions(snapshot, hmax):
-            add_structure_distributions(snapshot, hmax)
-            built += 1
-    if built:
-        print(
-            "[dataset_builder] Precomputed structure distributions for "
-            "{} snapshots in {:.3f}s (hmax={})".format(
-                built, time.perf_counter() - started, hmax
-            ),
-            flush=True,
-        )
-    return bool(built)
-
-
-def _write_snapshot_cache(cache_path, snapshots, total_nodes, kmax, hmax):
-    """Replace an upgraded cache only after the complete pickle is written."""
-    temporary_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb", dir=cache_path.parent, prefix="snapshots-", suffix=".tmp",
-            delete=False,
-        ) as cache_file:
-            temporary_path = Path(cache_file.name)
-            pickle.dump(
-                {"snapshots": snapshots, "total_nodes": total_nodes,
-                 "kmax": kmax, "hmax": hmax},
-                cache_file, protocol=pickle.HIGHEST_PROTOCOL,
-            )
-        os.replace(temporary_path, cache_path)
-    finally:
-        if temporary_path is not None and temporary_path.exists():
-            temporary_path.unlink()
-
-
 def build_snapshots(slices_dir):
     """Open the single partitioned cache used by all active consumers."""
     from datasets.snapshot_store import open_snapshot_store
     return open_snapshot_store(slices_dir)
 
 
-def _build_snapshot_inputs(slices_dir, manifest, staging, precompute_structures=True,
-                           existing=None):
-    """Build one k-core snapshot per indexed window (or legacy slice CSV).
+def _build_snapshot_inputs(slices_dir, manifest, staging):
+    """Build one k-core snapshot per indexed window.
 
     The input is a ``time_slices/step_<step>_window_<window>`` directory, not
     the raw dataset CSV. The resulting cache is scoped to that exact slice
     configuration so different window choices cannot share stale state.
     """
-    slices_dir = Path(slices_dir)
-    cache_dir = slices_dir / "snapshot_cache"
-    cache_path = cache_dir / "snapshots.pkl"
-    if existing is not None:
-        def completed():
-            for view in existing:
-                snapshot = dict(view)
-                if not has_structure_distributions(snapshot, existing.metadata["hmax"]):
-                    add_structure_distributions(snapshot, existing.metadata["hmax"])
-                yield snapshot
-        return (completed(), existing.metadata["total_nodes"],
-                existing.metadata["kmax"], existing.metadata["hmax"])
-
-    if cache_path.exists():
-        print(f"[dataset_builder] Loading cached snapshots from {cache_path}")
-        with cache_path.open("rb") as cache_file:
-            cached = pickle.load(cache_file)
-        snapshots = cached["snapshots"]
-        total_nodes = cached["total_nodes"]
-        for snapshot in snapshots:
-            if not _has_h_index_features(snapshot):
-                _add_h_index_features(snapshot)
-            max_h_index = _first_order_hmax(snapshot)
-            if snapshot.get("max_h_index") != max_h_index:
-                snapshot["max_h_index"] = max_h_index
-        kmax = cached.get(
-            "kmax", max((snapshot["max_core"] for snapshot in snapshots), default=0)
-        )
-        hmax = max(
-            (snapshot["max_h_index"] for snapshot in snapshots),
-            default=0,
-        )
-        def upgraded():
-            for snapshot in snapshots:
-                if precompute_structures and not has_structure_distributions(snapshot, hmax):
-                    add_structure_distributions(snapshot, hmax)
-                yield snapshot
-                # Release upgraded dense arrays as the writer advances.
-                snapshot.pop(STRUCTURE_DISTRIBUTION_KEY, None)
-        return upgraded(), total_nodes, kmax, hmax
-
     total_node_ids = set()
     kmax = hmax = 0
     for position, slice_info in enumerate(manifest["slices"]):

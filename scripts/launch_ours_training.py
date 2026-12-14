@@ -56,8 +56,7 @@ def _validate(name, slices_dir, output, snapshot_count):
     if checkpoint.get("split_config") != expected:
         raise ValueError("{}: checkpoint split does not match 70/15/15".format(name))
     feature = checkpoint.get("feature_config", {})
-    if (feature.get("split_rule") != expected["split_rule"]
-            or feature.get("numeric_dtype") != "float32"):
+    if feature.get("split_rule") != expected["split_rule"]:
         raise ValueError("{}: checkpoint feature protocol mismatch".format(name))
     metadata = json.loads((slices_dir / "snapshot_cache/metadata.json").read_text())
     if (model.kmax, model.hmax) != (metadata["kmax"], metadata["hmax"]):

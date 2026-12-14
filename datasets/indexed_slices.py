@@ -127,43 +127,15 @@ def iter_indexed_edges(source, window):
         raise ValueError("Indexed edge count mismatch")
 
 
-def legacy_digest(path):
-    digest = hashlib.sha256()
-    count = 0
-    with Path(path).open("rb") as handle:
-        if handle.readline().strip() != b"u,v,ts":
-            raise ValueError("Legacy slice must have u,v,ts header")
-        for line in handle:
-            digest.update(canonical_record(parse_record(line)))
-            count += 1
-    return count, digest.hexdigest()
-
-
 def logical_slice_identity(slices_dir, manifest):
-    """Content identity independent of paths, offsets, JSON layout and storage.
-
-    Indexed CSVs are immutable and use hashes certified at index creation.
-    Legacy slices have no certified hashes, so read their content once when
-    constructing the predictor identity. This is not a per-query operation.
-    """
-    directory = Path(slices_dir)
-    indexed = manifest.get("storage_format") == STORAGE_FORMAT
-    if indexed:
-        validate_source(directory, manifest)
+    """Hash certified windows independently of paths and byte offsets."""
+    validate_source(slices_dir, manifest)
     windows = []
     for position, item in enumerate(manifest["slices"]):
-        if indexed:
-            digest = item["sha256"]
-            if (not isinstance(digest, str) or len(digest) != 64
-                    or any(c not in "0123456789abcdef" for c in digest)):
-                raise ValueError("Invalid window content hash")
-        else:
-            filename = item["file"]
-            if Path(filename).name != filename:
-                raise ValueError("Legacy slice file must be a basename")
-            count, digest = legacy_digest(directory / filename)
-            if count != item["edge_count"]:
-                raise ValueError("Legacy slice record count mismatch")
+        digest = item["sha256"]
+        if (not isinstance(digest, str) or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)):
+            raise ValueError("Invalid window content hash")
         windows.append({
             "index": item.get("index", position),
             "start_ts": item["start_ts"], "end_ts": item["end_ts"],

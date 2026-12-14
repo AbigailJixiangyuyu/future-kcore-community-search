@@ -32,12 +32,12 @@ DATASETS = {
 # Keep historical data addressable for explicit checkpoint inspection.
 FORMAL_DATASETS = tuple(name for name in DATASETS if name != "mooc")
 DEFAULT_DATASETS = ("lastfm", "reddit", "sx-askubuntu", "sx-superuser")
-from methods.baseline_names import AUTHOR_MODELS, AVAILABLE, FORMAL
+from methods.baseline_names import AUTHOR_MODELS, FORMAL
 
 METHODS = FORMAL
 MIN_FREE_BYTES = 4 * 1024 ** 3
 
-from datasets.baseline_split import CURRENT_SPLIT, LEGACY_SPLIT, training_boundaries
+from datasets.baseline_split import CURRENT_SPLIT, training_boundaries
 from scripts.training_timeout import TRAINING_TIMEOUT_SECONDS, wait_for_training
 
 
@@ -64,8 +64,8 @@ def _run(command, cwd, *, env=None):
 
 def _train(job, job_path):
     method, dataset = job["method"], job["dataset"]
-    split_rule = job.get("split_rule", LEGACY_SPLIT)
-    train_end, fit_end = training_boundaries(job["snapshot_count"], split_rule)
+    if job["split_rule"] != CURRENT_SPLIT:
+        raise ValueError("training requires the current 70/15/15 split")
     slices = Path(job["slices_dir"])
     batch = Path(job["batch_dir"])
     output = batch / "artifacts" / method / dataset
@@ -75,75 +75,28 @@ def _train(job, job_path):
                PYTHONUNBUFFERED="1")
 
     epochs = 1 if job.get("smoke") else 50
-    if method in ("eagle", "eagle_hybrid"):
-        from scripts.launch_eagle_time_training import prepare_run
+    if method == "eagle_hybrid":
+        from training.baselines.eagle_hybrid import prepare_run
 
-        run, metadata = prepare_run(dataset, BASELINES / "EAGLE", output.parent,
-                                    epochs=epochs, gpu=0, split_rule=split_rule,
-                                    hybrid=method == "eagle_hybrid")
+        run, metadata = prepare_run(dataset, slices, BASELINES / "EAGLE", output.parent, epochs)
         _update(job_path, artifact=str(run), checkpoint=metadata["checkpoint"])
-        _run(metadata["command"][1:], run, env=env)
+        _run(metadata["command"], run, env=env)
         if not Path(metadata["checkpoint"]).is_file():
             raise FileNotFoundError("EAGLE did not produce its trained checkpoint")
-    elif method == "zebra":
-        zebra_root = BASELINES / "Zebra"
-        zebra_data = "{}-snapshot-{}-{}".format(
-            dataset, "70_15_15" if split_rule == CURRENT_SPLIT else "7x3", batch.name)
-        _run([sys.executable, "-u", zebra_root / "utils/preprocess_time_slices.py",
-              "--input", slices, "--data", zebra_data], ROOT, env=env)
-        _update(job_path, zebra_dataset=zebra_data,
-                artifact=str(zebra_root / "data" / zebra_data))
-        _run([sys.executable, "-u", "train.py", "--data", zebra_data,
-              "--snapshot-count", job["snapshot_count"], "--n_epoch", "50",
-              "--bs", "200", "--lr", "0.0001", "--patience", "5",
-              "--n_runs", "1", "--n_degree", "10", "--n_layer", "2",
-              "--n_head", "2", "--node_dim", "100", "--time_dim", "100",
-              "--memory_dim", "100", "--drop_out", "0.3",
-              "--message_function", "identity", "--memory_updater", "gru",
-              "--aggregator", "last", "--tppr_strategy", "streaming",
-              "--topk", "20", "--alpha_list", "0.1", "0.1",
-              "--beta_list", "0.5", "0.95", "--gpu", "0", "--save_best",
-              "--snapshot-split-rule", split_rule],
-             zebra_root, env=env)
-        sidecars = list((zebra_root / "saved_checkpoints").glob(
-            zebra_data + "*.pth.split.json"))
-        if len(sidecars) != 1 or not Path(str(sidecars[0])[:-len(".split.json")]).is_file():
-            raise FileNotFoundError("Zebra checkpoint and snapshot split sidecar were not produced")
-        _update(job_path, checkpoint=str(sidecars[0])[:-len(".split.json")])
     elif method in AUTHOR_MODELS:
         _run([sys.executable, "-u", "-m", "training.baselines.temporal_links",
-              method, slices, "--output-dir", output, "--split-rule", split_rule,
+              method, slices, "--output-dir", output,
               "--dataset", dataset, "--epochs", epochs],
              ROOT, env=env)
         if not (output / "best.pt").is_file():
             raise FileNotFoundError(method + " did not produce its trained checkpoint")
         _update(job_path, artifact=str(output), checkpoint=str(output / "best.pt"))
-    elif method == "swift":
-        _run(["bash", BASELINES / "SWIFT/run_local.sh",
-              BASELINES / "SWIFT/snapshot_adapter.py", slices,
-              "--output", output, "--model", "TGAT", "--epochs", "5",
-              "--train-end", train_end + 1, "--val-end", fit_end + 1,
-              "--split-rule", split_rule],
-             ROOT, env=env)
-        if not (output / "best.pt").is_file():
-            raise FileNotFoundError("SWIFT did not produce its trained checkpoint")
-        _update(job_path, artifact=str(output), checkpoint=str(output / "best.pt"))
     elif method == "tfwaveformer":
         _run([sys.executable, "-u", "-m", "training.baselines.tfwaveformer", slices,
               "--output-dir", output, "--device", "cuda:0", "--epochs", "30",
-              "--patience", "5", "--threads", "2", "--train-end-t", train_end,
-              "--val-end-t", fit_end, "--split-rule", split_rule], ROOT, env=env)
+              "--patience", "5", "--threads", "2"], ROOT, env=env)
         if not (output / "best.pt").is_file():
             raise FileNotFoundError("TFWaveFormer did not produce its trained checkpoint")
-        _update(job_path, artifact=str(output), checkpoint=str(output / "best.pt"))
-    elif method == "prism":
-        _run([sys.executable, "-u", "-m", "training.baselines.prism", slices,
-              "--output-dir", output, "--device", "cuda:0", "--epochs", "10",
-              "--train-end", train_end, "--val-end", fit_end,
-              "--split-rule", split_rule],
-             ROOT, env=env)
-        if not (output / "best.pt").is_file():
-            raise FileNotFoundError("PRISM did not produce its trained checkpoint")
         _update(job_path, artifact=str(output), checkpoint=str(output / "best.pt"))
     else:
         raise ValueError("unknown method: " + method)
@@ -224,8 +177,7 @@ def _select(requested, available, label):
     return selected
 
 
-def launch(dataset_names=None, method_names=None, *, start=True,
-           split_rule=CURRENT_SPLIT, jobs=None, smoke=False):
+def launch(dataset_names=None, method_names=None, *, start=True, jobs=None, smoke=False):
     from datasets.baseline_eval import load_test_samples
     from datasets.dataset_builder import load_time_slice_manifest
     import torch
@@ -235,7 +187,7 @@ def launch(dataset_names=None, method_names=None, *, start=True,
 
     dataset_names = _select(dataset_names, FORMAL_DATASETS, "dataset")
     method_names = _select(METHODS if method_names is None else method_names,
-                           AVAILABLE, "method")
+                           METHODS, "method")
     if smoke and not set(method_names) <= set(AUTHOR_MODELS + ("eagle_hybrid",)):
         raise ValueError("smoke requires author models or eagle_hybrid")
     if jobs is not None:
@@ -252,14 +204,12 @@ def launch(dataset_names=None, method_names=None, *, start=True,
         slices = ROOT / "data" / source_name / "time_slices" / configuration
         manifest = load_time_slice_manifest(slices)
         count = len(manifest["slices"])
-        _, fit_end = training_boundaries(count, split_rule)
+        _, fit_end = training_boundaries(count)
         load_test_samples(slices, count)
         counts[name] = (slices, count, fit_end)
     results = ROOT / "results"
     results.mkdir(parents=True, exist_ok=True)
-    label = "baseline_70_15_15_" if split_rule == CURRENT_SPLIT else "baseline_7x3_"
-    if smoke:
-        label = "baseline_smoke_"
+    label = "baseline_smoke_" if smoke else "baseline_70_15_15_"
     batch = Path(tempfile.mkdtemp(prefix=label +
                    datetime.now().strftime("%Y%m%d_%H%M%S") + "_", dir=results))
     (batch / "jobs").mkdir()
@@ -275,11 +225,11 @@ def launch(dataset_names=None, method_names=None, *, start=True,
             _write_json(path, dict(method=method, dataset=dataset,
                         snapshot_count=count, test_start_t=test_start,
                         slices_dir=str(slices), batch_dir=str(batch),
-                        log=str(log), split_rule=split_rule, status="scheduled", smoke=smoke,
+                        log=str(log), split_rule=CURRENT_SPLIT, status="scheduled", smoke=smoke,
                         timeout_seconds=TRAINING_TIMEOUT_SECONDS))
             job_paths.append(path)
     manifest_path = batch / "manifest.json"
-    _write_json(manifest_path, dict(protocol=split_rule,
+    _write_json(manifest_path, dict(protocol=CURRENT_SPLIT,
                 datasets=list(dataset_names), methods=list(method_names),
                 jobs=[str(job) for job in job_paths], status="scheduled",
                 created_at=datetime.now(timezone.utc).isoformat()))
@@ -314,7 +264,7 @@ def main():
     launch_parser.add_argument("--datasets", nargs="+", choices=sorted(FORMAL_DATASETS),
                                default=list(DEFAULT_DATASETS))
     launch_parser.add_argument("--smoke", action="store_true", help="isolated one-epoch run")
-    launch_parser.add_argument("--methods", nargs="+", choices=sorted(AVAILABLE),
+    launch_parser.add_argument("--methods", nargs="+", choices=sorted(METHODS),
                                default=list(METHODS))
     launch_parser.add_argument("--job", action="append", metavar="DATASET:METHOD",
                                help="Run only selected dataset/method pairs; repeat as needed")
