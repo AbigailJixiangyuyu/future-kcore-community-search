@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts import evaluate_communities as evaluator, full_graph_edge_f1
+from scripts.baseline_calibration import calibration_path, file_hash, read_calibration
 from scripts.evaluate_communities_batch import _run_evaluation
 from scripts.evaluation_timeout import FINALIZE_GRACE_SECONDS
 from methods.baseline_names import DISPLAY_NAMES, FORMAL
@@ -38,6 +39,7 @@ REUSABLE = {"complete", "timed_out", "no_samples"}
 def _options(args):
     return {
         "device": args.device, "threads": args.threads, "seed": SEED,
+        "use_calibration": args.use_calibration,
         "smoke_batch": str(args.smoke_batch.resolve()) if args.smoke_batch else None,
         "pairs_per_class": PAIRS_PER_CLASS, "stage_limit_seconds": STAGE_LIMIT_SECONDS,
         "sweep_protocol": full_graph_edge_f1.SAMPLED_PROTOCOL,
@@ -97,6 +99,10 @@ def _plan(args):
             else:
                 paths = [*dataset_paths, spec["checkpoint"]]
                 paths.extend(spec[key] for key in ("config", "model_source") if key in spec)
+                if args.use_calibration:
+                    read_calibration(spec)
+                    paths.append(calibration_path(spec))
+                    job["frozen_calibration_sha256"] = file_hash(calibration_path(spec))
                 job.update(input_files=_fingerprints(paths),
                            sweep={"status": "pending"}, community={"status": "pending"})
             jobs.append(job)
@@ -149,9 +155,9 @@ def _read_result(job, stage, run):
         model_fields = ("checkpoint", "config")
         if any(result.get(key) != job.get(key) for key in model_fields):
             raise ValueError("worker summary does not match the pinned model")
-        from scripts.baseline_calibration import calibration_path, file_hash
         digest = file_hash(calibration_path(job))
         if (not result.get("threshold_calibrated") or result.get("calibration_sha256") != digest
+                or job.get("frozen_calibration_sha256", digest) != digest
                 or (stage == "community" and job["sweep"]["calibration_sha256"] != digest)):
             raise ValueError("validation calibration missing or changed")
         stage_result.update(calibration_sha256=digest, threshold=result["threshold"],
@@ -264,8 +270,9 @@ def _evaluate(output, state, job, stage):
     if options["smoke_batch"]:
         command.extend(["--max-samples", "1" if stage == "sweep" else "10"])
     if stage == "sweep":
-        command.extend(["--full-graph-edge-f1", "--pairs-per-class", str(PAIRS_PER_CLASS),
-                        "--calibrate"])
+        command.extend(["--full-graph-edge-f1", "--pairs-per-class", str(PAIRS_PER_CLASS)])
+        if not options["use_calibration"]:
+            command.append("--calibrate")
     run = {"status": "running", "summary": str(stage_dir / "summary.json"),
            "log": str(log), "command": command}
     job[stage] = run
@@ -346,6 +353,8 @@ def main(argv=None):
     parser.add_argument("--smoke-batch", type=Path,
                         help="pin isolated one-epoch checkpoints; test one snapshot and ten queries")
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--use-calibration", action="store_true",
+                        help="require existing validation calibrations and run only held-out evaluations")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--output-dir", type=Path, help="new result directory")
     parser.add_argument("--resume-from", type=Path,
