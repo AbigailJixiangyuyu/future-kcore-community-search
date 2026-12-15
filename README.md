@@ -230,6 +230,9 @@ python scripts/evaluate_communities_batch.py --full-graph-edge-f1 --dry-run
 
 ### Two-Stage Baseline F1 Evaluation
 
+To test with existing validation thresholds and EAGLE's calibrated lambda
+without refitting, use `python -m scripts.evaluate_baselines_two_stage --datasets email --use-calibration --device cuda:0`.
+
 ```bash
 python scripts/evaluate_baselines_two_stage.py --dry-run
 
