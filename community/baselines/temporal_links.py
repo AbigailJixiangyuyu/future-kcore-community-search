@@ -1,9 +1,8 @@
 """Recover a k-core community from a single temporal link predictor."""
 
 from collections import defaultdict
-from itertools import islice
 
-from community.baselines.baseline_graph import component_after_peeling
+from community.baselines.baseline_graph import SnapshotEdgeScores, component_after_peeling
 from community.result import CommunityResult
 
 
@@ -14,11 +13,12 @@ class TemporalCommunity:
         self.link = link
         self.snapshots = link.snapshots
         self.threshold = threshold
-        self.batch_size = batch_size
+        self.edge_scores = SnapshotEdgeScores(link, batch_size)
         self.components = []
         self.adjacency = defaultdict(set)
 
     def _index(self, t):
+        self.edge_scores.advance(t)
         for i in range(len(self.components), t + 1):
             snapshot = self.snapshots[i]
             self.components.append(snapshot["k_core_comps"])
@@ -43,16 +43,7 @@ class TemporalCommunity:
                     nodes.update(component)
                     break
         pairs = ((u, v) for u in sorted(nodes) for v in sorted(self.adjacency[u] & nodes))
-        accepted = []
-        while True:
-            # Allow the pair encoder to bucket by sequence length before applying
-            # the GPU batch limit. No predictions are cached between queries.
-            chunk = max(self.batch_size, 16384) if self.link.method == "dygformer" else self.batch_size
-            batch = list(islice(pairs, chunk))
-            if not batch:
-                return nodes, accepted
-            scores = self.link.score_edges(batch, target_t=t + 1, batch_size=self.batch_size)
-            accepted.extend(pair for pair, p in zip(batch, scores) if p >= self.threshold)
+        return nodes, self.edge_scores.select(pairs, self.threshold)
 
     def query_community(self, q, k, t):
         nodes, edges = self.predict_candidate_edges(q, k, t)

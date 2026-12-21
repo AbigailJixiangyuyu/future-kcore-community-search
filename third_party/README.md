@@ -4,16 +4,21 @@ These directories contain the code used for the link-prediction baselines
 in this repository. The root-level `methods/` adapters connect the models to
 the shared snapshot cache; `community/evaluation.py` supplies the common query and
 evaluation protocol. Source directories retain their original internal import
-layout except for the TGN and DyGFormer import adjustments described below.
+layout except for the TGN, Zebra and DyGFormer import adjustments described below.
 
 | Baseline | Included implementation | Local adaptations |
 | --- | --- | --- |
-| TGAT | `TGAT/module.py` (`TGAN`) | Unmodified author model; snapshot adapter in `methods/tgat.py` |
+| Zebra | `Zebra/{model,modules,utils,evaluation,inference.py}` | Package-relative imports, streaming snapshot replay and validation-only selection in `training/baselines/zebra.py` |
+| TGAT (historical only) | `TGAT/module.py` (`TGAN`) | Unmodified author model; snapshot adapter in `methods/tgat.py` |
 | TGN | `TGN/{model,modules,utils}` (`TGN`) | Package-relative imports only; snapshot adapter in `methods/tgn.py` |
 | GraphMixer (GMixer) | `GraphMixer/model.py` (`Mixer_per_node`) | Standalone author model, sparse one-hop inputs and equivalent pairwise decoder in `methods/graphmixer.py` |
 | DyGFormer (DyG) | `DyGFormer/models/{DyGFormer,modules}.py` | Relative import and project sampler; joint pair adapter in `methods/dygformer.py` |
 | EAGLE | EAGLE Time and `tppr_node_finder` | `paper_hybrid`: Eq. (11) in snapshot units, no global recency normalization |
 | TFWaveFormer (TFWave) | `TFWaveFormer/models/{TFWaveFormer,modules}.py` and `snapshot_inference.py` | Snapshot training and inference |
+
+Zebra: `LuckyLYM/Zebra` (`da10931` with local changes, restored from
+`archive/legacy_baselines/third_party/Zebra`). Uses Numba, pandas and scikit-learn.
+The adapter saves learned weights only and reconstructs memory from observed events.
 
 TGAT: `StatsDLMathsRecomSys/Inductive-representation-learning-on-temporal-graphs`
 at `66b2ccdd6d466f342900d8837c21224a49eda7e5`. The upstream archive has no

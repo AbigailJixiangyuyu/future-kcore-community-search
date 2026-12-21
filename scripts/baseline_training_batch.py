@@ -31,7 +31,7 @@ DATASETS = {
 }
 # Keep historical data addressable for explicit checkpoint inspection.
 FORMAL_DATASETS = tuple(name for name in DATASETS if name != "mooc")
-DEFAULT_DATASETS = ("lastfm", "reddit", "sx-askubuntu", "sx-superuser")
+DEFAULT_DATASETS = ("email", "reddit", "lastfm", "wiki-talk-temporal")
 from methods.baseline_names import AUTHOR_MODELS, DISPLAY_NAMES, FORMAL
 
 METHODS = FORMAL
@@ -83,6 +83,14 @@ def _train(job, job_path):
         _run(metadata["command"], run, env=env)
         if not Path(metadata["checkpoint"]).is_file():
             raise FileNotFoundError("EAGLE did not produce its trained checkpoint")
+    elif method == "zebra":
+        _run([sys.executable, "-u", "-m", "training.baselines.zebra", slices,
+              "--dataset", dataset, "--output-dir", output, "--epochs", epochs], ROOT, env=env)
+        from methods.zebra import verify_checkpoint
+        checkpoint = output / "best.pt"
+        info = verify_checkpoint(checkpoint, slices, dataset, job["snapshot_count"])
+        _update(job_path, artifact=str(output), checkpoint=str(checkpoint),
+                checkpoint_sha256=info["checkpoint_sha256"], best_epoch=info["best_epoch"])
     elif method in AUTHOR_MODELS:
         _run([sys.executable, "-u", "-m", "training.baselines.temporal_links",
               method, slices, "--output-dir", output,
@@ -188,8 +196,8 @@ def launch(dataset_names=None, method_names=None, *, start=True, jobs=None, smok
     dataset_names = _select(dataset_names, FORMAL_DATASETS, "dataset")
     method_names = _select(METHODS if method_names is None else method_names,
                            METHODS, "method")
-    if smoke and not set(method_names) <= set(AUTHOR_MODELS + ("eagle_hybrid",)):
-        raise ValueError("smoke requires author models or eagle_hybrid")
+    if smoke and "tfwaveformer" in method_names:
+        raise ValueError("smoke does not support tfwaveformer")
     if jobs is not None:
         jobs = tuple(jobs)
         if not jobs or len(set(jobs)) != len(jobs):

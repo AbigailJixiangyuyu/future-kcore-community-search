@@ -5,7 +5,7 @@ from collections import defaultdict
 import numpy as np
 from scipy import sparse
 
-from community.baselines.baseline_graph import PredictedGraph
+from community.baselines.baseline_graph import PredictedGraph, SnapshotEdgeScores
 from community.result import CommunityResult
 
 
@@ -23,7 +23,7 @@ class EagleCommunityPredictor:
         self.snapshots = snapshots
         self.scorer = scorer
         self.threshold = float(threshold)
-        self.pair_batch_size = pair_batch_size
+        self.edge_scores = SnapshotEdgeScores(scorer, pair_batch_size)
         self.prepared_t = None
         self._communities = {k: defaultdict(set) for k in VALID_KS}
         self._neighbors = defaultdict(set)
@@ -43,6 +43,7 @@ class EagleCommunityPredictor:
             self.scorer.initialize_time(t)
         else:
             self.scorer.prepare_time(t)
+        self.edge_scores.advance(t)
         start = 0 if self.prepared_t is None else self.prepared_t + 1
         for index in range(start, t + 1):
             snapshot = self.snapshots[index]
@@ -73,15 +74,9 @@ class EagleCommunityPredictor:
         candidate = self.candidate(q, k, t)
         nodes = sorted(candidate)
         # Read only edges observed through t; no all-snapshot edge index.
-        pairs = [(u, v) for u in nodes for v in sorted(self._neighbors.get(u, ()))
-                 if v in candidate]
-        selected = []
-        for start in range(0, len(pairs), self.pair_batch_size):
-            batch = np.asarray(pairs[start:start + self.pair_batch_size], dtype=np.int64)
-            scores = self.scorer.score_edges(batch, target_t=t + 1,
-                                              batch_size=self.pair_batch_size)
-            selected.extend(tuple(edge) for edge in batch[scores >= self.threshold])
-        return nodes, selected
+        pairs = ((u, v) for u in nodes for v in sorted(self._neighbors.get(u, ()))
+                 if v in candidate)
+        return nodes, self.edge_scores.select(pairs, self.threshold)
 
     def query_community(self, q, k, t):
         nodes, selected = self.predict_candidate_edges(q, k, t)

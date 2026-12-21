@@ -18,7 +18,7 @@ from methods.baseline_names import AUTHOR_MODELS
 KS = (3, 4, 5, 6, 7)
 BATCH_SIZES = {
     "ours": 512, "tfwaveformer": 128,
-    "tgat": 128, "tgn": 128, "graphmixer": 128, "dygformer": 128, "eagle_hybrid": 65536,
+    "zebra": 2048, "tgn": 128, "graphmixer": 128, "dygformer": 128, "eagle_hybrid": 65536,
 }
 TIMING_SCOPE = "q_k_t_to_materialized_nodes_and_edges_after_snapshot_update"
 
@@ -81,6 +81,11 @@ def load_link_predictor(spec, *, device):
     """Return snapshots and the checkpoint's link scorer before community recovery."""
     method = spec["method"]
     slices, checkpoint = spec["slices_dir"], spec["checkpoint"]
+    if method == "zebra":
+        from datasets.dataset_builder import build_snapshots
+        from methods.zebra import ZebraLinks
+        snapshots = build_snapshots(slices)[0]
+        return snapshots, ZebraLinks(snapshots, spec, device)
     if method in AUTHOR_MODELS:
         from datasets.dataset_builder import build_snapshots
         from methods.temporal_links import load_predictor
@@ -102,7 +107,7 @@ def build_predictor(spec, *, device, threshold=0.5, batch_size=None):
     method = spec["method"]
     batch_size = BATCH_SIZES[method] if batch_size is None else batch_size
     slices, checkpoint = spec["slices_dir"], spec["checkpoint"]
-    if method in AUTHOR_MODELS:
+    if method in AUTHOR_MODELS or method == "zebra":
         from community.baselines.temporal_links import TemporalCommunity
         _, link = load_link_predictor(spec, device=device)
         return TemporalCommunity(link, threshold, batch_size)

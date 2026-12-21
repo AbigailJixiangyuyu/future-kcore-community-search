@@ -86,7 +86,7 @@ def _validation_scores(method, link, pairs, batch_size):
     if method == "eagle_hybrid":
         intercept, slope = link.paper_components(pairs)
         return {x: intercept + np.float32(x) * slope for x in LAMBDAS}
-    if method in AUTHOR_MODELS:
+    if method in AUTHOR_MODELS or method == "zebra":
         return {None: link._predict(pairs, batch_size)}
     from methods.tfwaveformer import load_runtime
     runtime = load_runtime()
@@ -132,7 +132,7 @@ def calibrate(spec, device):
     record = binding(spec)
     train, fit = record["train_end_t"], record["fit_end_t"]
     snapshots, link = load_link_predictor({**spec, "lambda": 1.}, device=device)
-    if method in AUTHOR_MODELS:
+    if method in AUTHOR_MODELS or method == "zebra":
         boundaries = (link.train_end_t, link.fit_end_t)
     elif method == "tfwaveformer":
         boundaries = (link.training_metadata["train_end_t"], link.fit_end_t)

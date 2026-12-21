@@ -28,7 +28,7 @@ from scripts.evaluation_timeout import (
 from scripts.training_metrics import training_time_metrics
 
 METHODS = ("ours",) + FORMAL
-METRICS_PROTOCOL = "community_eval_v2_separate_snapshot_updates"
+METRICS_PROTOCOL = "community_eval_v3_snapshot_prediction_cache"
 
 
 def resolve_spec(dataset, method, *, root=ROOT, checkpoint=None):
@@ -56,6 +56,9 @@ def resolve_spec(dataset, method, *, root=ROOT, checkpoint=None):
                 continue
             if job.get("smoke") and checkpoint is None:
                 continue
+            if checkpoint is None and (job.get("status") != "complete"
+                                       or job.get("source_status", "complete") != "complete"):
+                continue
             if job.get("dataset") != dataset or job.get("method") != method:
                 continue
             if Path(job["slices_dir"]).resolve() != slices.resolve():
@@ -70,7 +73,7 @@ def resolve_spec(dataset, method, *, root=ROOT, checkpoint=None):
             else:
                 if job.get("checkpoint"):
                     add(job["checkpoint"], **fields)
-                # Failed/timed-out jobs may still have a usable best checkpoint.
+                # Partial checkpoints are only available by explicit request.
                 add(job_path.parent.parent / "artifacts" / method / dataset / "best.pt", **fields)
                 if job.get("artifact"):
                     add(Path(job["artifact"]) / "best.pt", **fields)
@@ -208,7 +211,7 @@ def run_evaluation(args, *, spec=None):
         "snapshot_file_io_in_update_time": False,
         "inference_batch_size": args.batch_size or BATCH_SIZES[args.method],
         "threads": args.threads, "seed": args.seed,
-        "cross_query_prediction_cache": args.method == "ours",
+        "cross_query_prediction_cache": True,
         "timeout_seconds": args.timeout_seconds, "timeout_scope": "whole_evaluation_wall_time",
         "truncated": False,
     }
