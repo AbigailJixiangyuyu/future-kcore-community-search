@@ -10,7 +10,7 @@ community evaluation uses `k=3..7`.
   BFS over the cumulative historical graph, then generate edges among the
   selected nodes. Edge generation does not perform a final k-core decomposition.
 - **Formal baselines:** DyGFormer (DyG), TFWaveFormer (TFWave), TGN,
-  GraphMixer (GMixer), TGAT and EAGLE. Each scores historical candidate edges and
+  GraphMixer (GMixer), Zebra and EAGLE. Each scores historical candidate edges and
   recovers the connected k-core containing `q`.
 
 Community entry points live in `community/`:
@@ -65,11 +65,13 @@ Snapshots and evaluation samples are cached under
 
 The batch launcher starts a background supervisor and prints the batch path.
 Each model has a separate training process, log, checkpoint and calibration.
-The Ours and baseline batch launchers enforce an eight-hour wall-time limit
+The Ours and baseline batch launchers enforce a twelve-hour wall-time limit
 per model and dataset. Timed-out jobs are stopped before the next job starts.
 MOOC is excluded from formal training and default evaluation batches.
 Use `--methods` with the IDs `dygformer`, `tfwaveformer`, `tgn`, `graphmixer`,
-`tgat` or `eagle_hybrid` (EAGLE) to select a subset of baselines.
+`zebra` or `eagle_hybrid` (EAGLE) to select a subset of baselines.
+The baseline CLI defaults to email, reddit, lastfm and wiki-talk-temporal.
+For sparse runs, repeat `--job DATASET:METHOD` instead of taking a Cartesian product.
 
 ```bash
 python -m scripts.baseline_training_batch launch --datasets email
@@ -89,12 +91,14 @@ python -m scripts.evaluate_baselines_two_stage --datasets email \
 
 The smoke check uses the complete validation window, one test snapshot and
 ten community queries. Smoke checkpoints require explicit selection. See
-[model sources](third_party/README.md) for revisions. TGAT uses two attention
-layers with 20 recent neighbors per hop. TGN uses one attention layer with 10
+[model sources](third_party/README.md) for revisions. Zebra uses streaming
+T-PPR (top 20), batches of 200 and validation AP for model selection. Each
+run stores its converted events, mappings, best weights and split/hashes
+under `artifacts/zebra/DATASET`. TGN uses one attention layer with 10
 neighbors, GRU memory, identity messages and last-message aggregation.
 
 These are author models under this project's snapshot protocol, not reproductions
-of the papers' event-level experiments. Both use the same chronological split,
+of the papers' event-level experiments. TGN, GraphMixer and DyGFormer use the same chronological split,
 zero attributes, snapshot timestamps, 1:1 negative sampling, and mean logits
 over both edge directions. Training makes one optimizer step per labeled
 snapshot and selects by validation loss. TGN commits observed edges only
@@ -136,13 +140,13 @@ checkpoint. Batch training stores checkpoints under `results/`.
 ## Evaluate
 
 The unified evaluator needs only the prepared dataset name and method. It
-automatically locates the newest existing checkpoint, including partial best
-checkpoints left by interrupted training. Baseline jobs must use the
+automatically locates the newest completed baseline checkpoint. Interrupted
+baseline weights are excluded from automatic selection. Baseline jobs must use the
 70/15/15 split. Missing models are skipped, not scored as zero.
 
 ```bash
 python scripts/evaluate_communities.py email ours
-python scripts/evaluate_communities.py email tgat
+python scripts/evaluate_communities.py email zebra
 
 # Resolve the checkpoint and cohort without running queries
 python scripts/evaluate_communities.py email eagle_hybrid --describe
@@ -182,6 +186,11 @@ Time-limited results can cover different query prefixes across methods.
 After maintaining snapshot `t`, the query timer starts with `(q,k,t)` and ends
 after the final community node **and edge** sets are materialized. It includes
 query-dependent preparation, inference, search, and edge construction.
+For each baseline, the first query needing a historical edge at `t` pays
+for its prediction. Later queries at the same `t` reuse that score, including
+scores below the cutoff. Advancing to another snapshot clears the scores.
+Community recovery still runs independently for each query. Calibration and
+full-graph scoring do not share this cache.
 Snapshot maintenance is timed separately, once per consecutive snapshot from
 `start_t` through `N-2`, including snapshots without queries. Ours recomputes
 coreness and three h-index rounds and updates its history graph, T-PPR, TCS,

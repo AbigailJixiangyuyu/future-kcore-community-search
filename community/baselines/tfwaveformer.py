@@ -4,7 +4,7 @@ from collections import defaultdict
 
 import numpy as np
 
-from community.baselines.baseline_graph import component_after_peeling
+from community.baselines.baseline_graph import SnapshotEdgeScores, component_after_peeling
 from community.result import CommunityResult
 
 
@@ -22,7 +22,7 @@ class TFWaveFormerCommunityPredictor:
         self.snapshots = snapshots
         self.link_predictor = link_predictor
         self.threshold = float(threshold)
-        self.batch_size = batch_size
+        self.edge_scores = SnapshotEdgeScores(link_predictor, batch_size)
         self.prepared_t = -1
         self.communities = []
         self.adjacency = defaultdict(set)
@@ -43,6 +43,7 @@ class TFWaveFormerCommunityPredictor:
             self.link_predictor.initialize_time(t)
         else:
             self.link_predictor.prepare_time(t)
+        self.edge_scores.advance(t)
         for step in range(self.prepared_t + 1, t + 1):
             snapshot = self.snapshots[step]
             self.communities.append(snapshot["k_core_comps"])
@@ -72,27 +73,9 @@ class TFWaveFormerCommunityPredictor:
         if t < self.link_predictor.fit_end_t:
             raise ValueError("query time precedes fit_end_t")
         candidate = self.candidate(q, k)
-        accepted = []
-        batch = []
-
-        def score_batch():
-            if batch:
-                scores = self.link_predictor.score_edges(
-                    np.asarray(batch, dtype=np.int64), target_t=t + 1,
-                    batch_size=self.batch_size,
-                )
-                accepted.extend(pair for pair, score in zip(batch, scores)
-                                if score >= self.threshold)
-
-        for u in sorted(candidate):
-            for v in sorted(self.adjacency[u] & candidate):
-                if u < v:
-                    batch.append((u, v))
-                    if len(batch) == self.batch_size:
-                        score_batch()
-                        batch = []
-        score_batch()
-        return candidate, accepted
+        pairs = ((u, v) for u in sorted(candidate)
+                 for v in sorted(self.adjacency[u] & candidate) if u < v)
+        return candidate, self.edge_scores.select(pairs, self.threshold)
 
     def query_community(self, q, k, t):
         nodes, edges = self.predict_candidate_edges(q, k, t)

@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass
+from itertools import islice
 
 import networkit as nk
 import numpy as np
@@ -11,6 +12,38 @@ from scipy import sparse
 # Networkit 11.0.1 still looks up this NumPy alias when bulk-loading COO edges.
 if "ulong" not in np.__dict__:
     np.ulong = np.uint64
+
+
+class SnapshotEdgeScores:
+    """Lazy scores shared by queries against one predictor at one snapshot."""
+
+    def __init__(self, scorer, batch_size):
+        self.scorer = scorer
+        self.batch_size = batch_size
+        self.t = None
+        self.scores = {}
+
+    def advance(self, t):
+        if self.t != t:
+            self.scores.clear()
+            self.t = t
+
+    def select(self, pairs, threshold):
+        """Filter a stream of unique historical pairs (u < v) in candidate order."""
+        accepted = []
+        # Gather misses across GPU batches; DyG can still bucket by sequence length.
+        chunk_size = max(16384, self.batch_size)
+        pairs = iter(pairs)
+        while chunk := list(islice(pairs, chunk_size)):
+            missing = [pair for pair in chunk if pair not in self.scores]
+            if missing:
+                values = self.scorer.score_edges(
+                    np.asarray(missing, dtype=np.int64), target_t=self.t + 1,
+                    batch_size=self.batch_size,
+                )
+                self.scores.update(zip(missing, values.tolist()))
+            accepted.extend(pair for pair in chunk if self.scores[pair] >= threshold)
+        return accepted
 
 
 def component_after_peeling(nodes, edges, q, k):

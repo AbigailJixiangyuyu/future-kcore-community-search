@@ -1,7 +1,7 @@
 """Public experiment names, independent of the training and evaluation CLIs."""
 
-AUTHOR_MODELS = ("tgat", "tgn", "graphmixer", "dygformer")
-FORMAL = AUTHOR_MODELS + ("eagle_hybrid", "tfwaveformer")
+AUTHOR_MODELS = ("tgn", "graphmixer", "dygformer")
+FORMAL = ("zebra",) + AUTHOR_MODELS + ("eagle_hybrid", "tfwaveformer")
 
 # Display only: commands, checkpoints and result keys use the stable method IDs.
 DISPLAY_NAMES = {
@@ -10,6 +10,7 @@ DISPLAY_NAMES = {
     "tfwaveformer": "TFWaveFormer (TFWave)",
     "tgn": "TGN",
     "graphmixer": "GraphMixer (GMixer)",
-    "tgat": "TGAT",
+    "tgat": "TGAT",  # Historical batch status only.
+    "zebra": "Zebra",
     "eagle_hybrid": "EAGLE",
 }

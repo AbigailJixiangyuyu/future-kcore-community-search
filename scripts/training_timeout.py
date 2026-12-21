@@ -1,11 +1,11 @@
-"""Bound each training job, including its descendants, to eight hours."""
+"""Bound each training job, including its descendants, to twelve hours."""
 
 import os
 import signal
 import subprocess
 
 
-TRAINING_TIMEOUT_SECONDS = 8 * 60 * 60
+TRAINING_TIMEOUT_SECONDS = 12 * 60 * 60
 TERMINATE_GRACE_SECONDS = 10
 
 
