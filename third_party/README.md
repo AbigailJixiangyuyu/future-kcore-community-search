@@ -11,10 +11,10 @@ layout except for the TGN, Zebra and DyGFormer import adjustments described belo
 | Zebra | `Zebra/{model,modules,utils,evaluation,inference.py}` | Package-relative imports, streaming snapshot replay and validation-only selection in `training/baselines/zebra.py` |
 | TGAT (historical only) | `TGAT/module.py` (`TGAN`) | Unmodified author model; snapshot adapter in `methods/tgat.py` |
 | TGN | `TGN/{model,modules,utils}` (`TGN`) | Package-relative imports only; snapshot adapter in `methods/tgn.py` |
-| GraphMixer (GMixer) | `GraphMixer/model.py` (`Mixer_per_node`) | Standalone author model, sparse one-hop inputs and equivalent pairwise decoder in `methods/graphmixer.py` |
-| DyGFormer (DyG) | `DyGFormer/models/{DyGFormer,modules}.py` | Relative import and project sampler; joint pair adapter in `methods/dygformer.py` |
+| GMixer | `GraphMixer/model.py` (`Mixer_per_node`) | Standalone author model, sparse one-hop inputs and equivalent pairwise decoder in `methods/gmixer.py` |
+| DyG | `DyGFormer/models/{DyGFormer,modules}.py` | Relative import and project sampler; joint pair adapter in `methods/dyg.py` |
 | EAGLE | EAGLE Time and `tppr_node_finder` | `paper_hybrid`: Eq. (11) in snapshot units, no global recency normalization |
-| TFWaveFormer (TFWave) | `TFWaveFormer/models/{TFWaveFormer,modules}.py` and `snapshot_inference.py` | Snapshot training and inference |
+| TFWave | `TFWaveFormer/models/{TFWaveFormer,modules}.py` and `snapshot_inference.py` | Snapshot training and inference |
 
 Zebra: `LuckyLYM/Zebra` (`da10931` with local changes, restored from
 `archive/legacy_baselines/third_party/Zebra`). Uses Numba, pandas and scikit-learn.

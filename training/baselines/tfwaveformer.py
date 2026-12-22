@@ -14,8 +14,9 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 import torch
 import torch.nn.functional as F
 
-from methods.tfwaveformer import DEFAULT_ROOT, load_runtime, load_snapshot_edges
+from methods.tfwave import DEFAULT_ROOT, load_runtime, load_snapshot_edges
 from datasets.baseline_split import CURRENT_SPLIT, training_boundaries
+from datasets.dataset_builder import load_time_slice_manifest
 
 
 def sample_negatives(nodes, positive_edges, count, rng):
@@ -111,12 +112,12 @@ def run_epoch(runtime, model, snapshots, config, train_end, val_end, *,
     labels, scores = np.concatenate(val_labels), np.concatenate(val_scores)
     results["val"]["ap"] = float(average_precision_score(labels, scores))
     results["val"]["auc"] = float(roc_auc_score(labels, scores))
-    return results, history.digest.hexdigest()
+    return results
 
 
 def train(snapshots, runtime, config, output_dir, *,
           epochs=100, patience=5, batch_size=128, learning_rate=1e-4,
-          weight_decay=0., seed=2024, device="cpu", max_edges=None, source=None):
+          weight_decay=0., seed=2024, device="cpu", max_edges=None, source=None, dataset=None):
     for name, value in (("epochs", epochs), ("patience", patience), ("batch_size", batch_size)):
         runtime.integer(value, name, 1)
     if max_edges is not None:
@@ -130,7 +131,7 @@ def train(snapshots, runtime, config, output_dir, *,
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=False)
     metadata = dict(
-        protocol=runtime.PROTOCOL_VERSION, source=source, config=asdict(config),
+        protocol=runtime.PROTOCOL_VERSION, source=source, dataset=dataset, config=asdict(config),
         train_end_t=train_end, val_end_t=val_end, fit_end_t=val_end,
         first_test_target_t=val_end + 1, snapshot_count=len(snapshots),
         train_target_range=[1, train_end], val_target_range=[train_end + 1, val_end],
@@ -151,7 +152,7 @@ def train(snapshots, runtime, config, output_dir, *,
         optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
         best_ap, stale = -1., 0
         for epoch in range(epochs):
-            metrics, prefix = run_epoch(
+            metrics = run_epoch(
                 runtime, model, snapshots, config, train_end, val_end,
                 device=device, batch_size=batch_size, seed=seed + epoch,
                 optimizer=optimizer, max_edges=max_edges,
@@ -161,7 +162,7 @@ def train(snapshots, runtime, config, output_dir, *,
                 best_ap, stale = metrics["val"]["ap"], 0
                 checkpoint = dict(
                     protocol=runtime.PROTOCOL_VERSION, config=asdict(config), fit_end_t=val_end,
-                    fit_history_sha256=prefix, epoch=epoch, val_metrics=metrics["val"],
+                    epoch=epoch, val_metrics=metrics["val"],
                     state_dict={k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
                     training=metadata.copy(),
                 )
@@ -224,6 +225,7 @@ def main():
         epochs=args.epochs, patience=args.patience, batch_size=args.batch_size,
         learning_rate=args.learning_rate, weight_decay=args.weight_decay, seed=args.seed,
         device=args.device, max_edges=args.max_edges_per_snapshot, source=str(slices),
+        dataset=load_time_slice_manifest(slices)["dataset"],
     )
     print(json.dumps(metadata, indent=2), flush=True)
 

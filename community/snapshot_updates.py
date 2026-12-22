@@ -30,7 +30,7 @@ def update_snapshot(predictor, t, *, method, device):
     observed = snapshots[t]
     edges = observed["edge_list"]
     nodes = observed["core_dict"].keys()
-    ours = method == "ours"
+    ours = method == "Ours"
     order = getattr(predictor, "order", DEFAULT_STRUCTURE_ORDER) if ours else 1
     synchronize(device)
     started = time.perf_counter()

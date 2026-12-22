@@ -17,7 +17,7 @@ Usage (CLI):
 Usage (library):
     from datasets.community_eval_builder import build_community_eval_dataset
     data = build_community_eval_dataset(
-        "data/email-Eu-core-temporal/time_slices/step_604800_window_604800"
+        "data/Email/time_slices/step_302400_window_604800"
     )
     for s in data["samples"]:
         print(s["query"], s["k"], s["t"], len(s["community"]))
@@ -42,7 +42,7 @@ from datasets.dataset_builder import (
 DEFAULT_MAX_PER_KT = 20
 DEFAULT_SEED = 42
 DATASET_SAMPLE_FRACTIONS = {
-    "wiki-talk-temporal": 1 / 6,
+    "Wiki-Talk": 1 / 6,
 }
 
 

@@ -46,12 +46,10 @@ def index_windows(source, windows):
     active = set()
     cursor = count = 0
     first = previous = None
-    source_hash = hashlib.sha256()
     with source.open("rb") as handle:
         header = handle.readline()
         if header.strip() != b"u,v,ts":
             raise ValueError("Indexed CSV requires the exact u,v,ts header")
-        source_hash.update(header)
         while True:
             offset = handle.tell()
             line = handle.readline()
@@ -74,7 +72,6 @@ def index_windows(source, windows):
             normalized = canonical_record(edge)
             for i in active:
                 digests[i].update(normalized)
-            source_hash.update(line)
             count += 1
         for boundary in boundaries[cursor:]:
             positions[boundary] = (offset, count)
@@ -91,7 +88,7 @@ def index_windows(source, windows):
             edge_count=last_row - first_row, sha256=digests[i].hexdigest(),
         ))
     return indexed, dict(
-        source_signature=dict(before, sha256=source_hash.hexdigest()),
+        source_signature=before,
         source_edge_count=count, first_timestamp=first, last_timestamp=previous,
     )
 

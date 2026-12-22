@@ -9,8 +9,8 @@ community evaluation uses `k=3..7`.
 - **Ours:** Predict next-snapshot node coreness on demand, select a community by
   BFS over the cumulative historical graph, then generate edges among the
   selected nodes. Edge generation does not perform a final k-core decomposition.
-- **Formal baselines:** DyGFormer (DyG), TFWaveFormer (TFWave), TGN,
-  GraphMixer (GMixer), Zebra and EAGLE. Each scores historical candidate edges and
+- **Formal baselines:** DyG, TFWave, TGN, GMixer, Zebra and EAGLE.
+  Each scores historical candidate edges and
   recovers the connected k-core containing `q`.
 
 Community entry points live in `community/`:
@@ -35,11 +35,12 @@ Datasets, model checkpoints, and native
 build outputs are not included in Git.
 
 Place timestamp-sorted, integer `u,v,ts` records in
-`data/<dataset>/<dataset>.csv`, with that header. Create indexed time windows
-before training or evaluating:
+`data/<dataset>/<dataset>.csv`, with that header. For raw edge lists, see
+`python -m datasets.standardize_temporal_dataset --help`. Create indexed time
+windows before training or evaluating:
 
 ```bash
-python -m datasets.build_time_slices email-Eu-core-temporal 302400 604800
+python -m datasets.build_time_slices Email 302400 604800
 ```
 
 This command **rebuilds** the dataset's time-slice configuration and its
@@ -47,7 +48,7 @@ derived caches. Use indexed CSV windows and version 3 snapshot caches.
 Prepare the shared query samples before launching a batch:
 
 ```bash
-python -m datasets.community_eval_builder data/email-Eu-core-temporal/time_slices/step_302400_window_604800
+python -m datasets.community_eval_builder data/Email/time_slices/step_302400_window_604800
 ```
 
 Snapshots and evaluation samples are cached under
@@ -55,11 +56,34 @@ Snapshots and evaluation samples are cached under
 
 | Dataset | Window | Evaluation k |
 | --- | --- | --- |
-| email-Eu-core-temporal | week | 3-7 |
-| reddit | 3 days | 3-7 |
-| lastfm, sx-askubuntu, sx-superuser, sx-stackoverflow | 4 weeks | 3-7 |
-| wiki-talk-temporal | week | 3-7 |
-| tgbl-coin | day | 3-7 |
+| Email | week | 3-7 |
+| LastFM | 4 weeks | 3-7 |
+| Reddit | 3 days | 3-7 |
+| Ask-Ub | 4 weeks | 3-7 |
+| Sup-User | 4 weeks | 3-7 |
+| Coin | day | 3-7 |
+| Wiki-Talk | week | 3-7 |
+| Stack | 4 weeks | 3-7 |
+
+Use these case-sensitive names in commands, directories and result records.
+For example, Email's source file is `data/Email/Email.csv`.
+Historical run records and delivery archives are unchanged and are not
+automatically selected by the new names.
+
+## Experiment Commands
+
+Run these modules with `python -m` from the project root:
+
+| Module | Purpose |
+| --- | --- |
+| `scripts.launch_ours_training` | Launch or inspect an Ours training batch. |
+| `scripts.baseline_training_batch` | Launch or inspect a baseline training batch. |
+| `scripts.evaluate_baselines_two_stage` | Calibrate on validation, then score held-out edges and communities. |
+| `scripts.evaluate_communities` | Inspect or evaluate one dataset and method. |
+| `scripts.evaluate_communities_batch` | Evaluate available models with a shared query cohort and frozen thresholds. |
+
+The remaining `scripts/` modules implement calibration, edge metrics, training
+time reporting, or time limits. Data preparation commands live under `datasets/`.
 
 ## Independent baseline experiments
 
@@ -68,25 +92,25 @@ Each model has a separate training process, log, checkpoint and calibration.
 The Ours and baseline batch launchers enforce a twelve-hour wall-time limit
 per model and dataset. Timed-out jobs are stopped before the next job starts.
 MOOC is excluded from formal training and default evaluation batches.
-Use `--methods` with the IDs `dygformer`, `tfwaveformer`, `tgn`, `graphmixer`,
-`zebra` or `eagle_hybrid` (EAGLE) to select a subset of baselines.
-The baseline CLI defaults to email, reddit, lastfm and wiki-talk-temporal.
+Use `--methods` with the case-sensitive names DyG, TFWave, TGN, GMixer, Zebra
+or EAGLE to select a subset of baselines.
+The baseline CLI defaults to Email, Reddit, LastFM and Wiki-Talk.
 For sparse runs, repeat `--job DATASET:METHOD` instead of taking a Cartesian product.
 
 ```bash
-python -m scripts.baseline_training_batch launch --datasets email
+python -m scripts.baseline_training_batch launch --datasets Email
 # After training: validate, evaluate sampled test edges and community queries
-python -m scripts.evaluate_baselines_two_stage --datasets email
+python -m scripts.evaluate_baselines_two_stage --datasets Email
 # Evaluate again using the frozen thresholds, including Ours if available
-python -m scripts.evaluate_communities_batch --datasets email
+python -m scripts.evaluate_communities_batch --datasets Email
 
 # One epoch, isolated from normal checkpoint discovery:
-python -m scripts.baseline_training_batch launch --datasets email \
-  --methods graphmixer dygformer eagle_hybrid --smoke
+python -m scripts.baseline_training_batch launch --datasets Email \
+  --methods GMixer DyG EAGLE --smoke
 # Set BATCH to the printed directory; wait for all three jobs to complete.
 python -m scripts.baseline_training_batch status "$BATCH"
-python -m scripts.evaluate_baselines_two_stage --datasets email \
-  --methods graphmixer dygformer eagle_hybrid --smoke-batch "$BATCH"
+python -m scripts.evaluate_baselines_two_stage --datasets Email \
+  --methods GMixer DyG EAGLE --smoke-batch "$BATCH"
 ```
 
 The smoke check uses the complete validation window, one test snapshot and
@@ -94,17 +118,17 @@ ten community queries. Smoke checkpoints require explicit selection. See
 [model sources](third_party/README.md) for revisions. Zebra uses streaming
 T-PPR (top 20), batches of 200 and validation AP for model selection. Each
 run stores its converted events, mappings, best weights and split/hashes
-under `artifacts/zebra/DATASET`. TGN uses one attention layer with 10
+under `artifacts/Zebra/DATASET`. TGN uses one attention layer with 10
 neighbors, GRU memory, identity messages and last-message aggregation.
 
 These are author models under this project's snapshot protocol, not reproductions
-of the papers' event-level experiments. TGN, GraphMixer and DyGFormer use the same chronological split,
+of the papers' event-level experiments. TGN, GMixer and DyG use the same chronological split,
 zero attributes, snapshot timestamps, 1:1 negative sampling, and mean logits
 over both edge directions. Training makes one optimizer step per labeled
 snapshot and selects by validation loss. TGN commits observed edges only
 after all predictions for the snapshot and rebuilds memory at inference.
-GraphMixer uses its standalone upstream Mixer and a sparse one-hop projection
-of training-node one-hot features (unknown column for later nodes). DyGFormer
+GMixer uses its standalone upstream Mixer and a sparse one-hop projection
+of training-node one-hot features (unknown column for later nodes). DyG
 jointly encodes both endpoints.
 EAGLE trains Time on a train/validation-only event export, updates T-PPR
 on observed edges, and combines the two scores using Eq. (11).
@@ -114,23 +138,26 @@ on observed edges, and combines the two scores using Eq. (11).
 Train a coreness model for a prepared slice configuration:
 
 ```bash
-python -m training.ours data/email-Eu-core-temporal/time_slices/step_302400_window_604800
+python -m training.ours data/Email/time_slices/step_302400_window_604800
 ```
 
 The default Ours checkpoint is saved under that slice directory's
-`model_cache/`. Pass `--checkpoint` to select another current-format model.
-Ours requires float32 features and weights, current-snapshot structures, and
-the architecture markers written by `training.ours`. Retrain older checkpoints;
-the loader does not convert weights or ignore retired model options.
+`model_cache/`. The formal weights in `models/<dataset>/Ours/best.pt` use
+the active `b` structure pooling. The loader requires matching architecture
+markers, float32 features and weights, and current-snapshot structures.
+The experimental `target_residual` architecture is not active.
 For CPU inference, replace `cuda:0` with `cpu`.
 
 ```bash
 # Node selection only
-SLICES=data/email-Eu-core-temporal/time_slices/step_302400_window_604800
-python -m community.ours query 413 7 128 --slices-dir "$SLICES" --device cuda:0
+SLICES=data/Email/time_slices/step_302400_window_604800
+CHECKPOINT=models/Email/Ours/best.pt
+python -m community.ours query 413 7 128 --slices-dir "$SLICES" \
+  --checkpoint "$CHECKPOINT" --device cuda:0
 
 # Complete Ours community: selected nodes and generated edges
-python -m community.generated_edges 413 7 128 --slices-dir "$SLICES" --device cuda:0
+python -m community.generated_edges 413 7 128 --slices-dir "$SLICES" \
+  --checkpoint "$CHECKPOINT" --device cuda:0
 ```
 
 Ours caches compatible historical streaming state automatically at the first
@@ -140,19 +167,20 @@ checkpoint. Batch training stores checkpoints under `results/`.
 ## Evaluate
 
 The unified evaluator needs only the prepared dataset name and method. It
-automatically locates the newest completed baseline checkpoint. Interrupted
+looks for weights in `models/<dataset>/<method>/` and completed training
+runs under `results/`. Interrupted
 baseline weights are excluded from automatic selection. Baseline jobs must use the
 70/15/15 split. Missing models are skipped, not scored as zero.
 
 ```bash
-python scripts/evaluate_communities.py email ours
-python scripts/evaluate_communities.py email zebra
+python scripts/evaluate_communities.py Email Ours
+python scripts/evaluate_communities.py Email Zebra
 
 # Resolve the checkpoint and cohort without running queries
-python scripts/evaluate_communities.py email eagle_hybrid --describe
+python scripts/evaluate_communities.py Email EAGLE --describe
 
 # Small verification run
-python scripts/evaluate_communities.py email graphmixer --max-samples 2
+python scripts/evaluate_communities.py Email GMixer --max-samples 2
 ```
 
 Without overrides, all methods read the persisted shared community samples,
@@ -212,7 +240,12 @@ override it. Formal baselines require a matching
 model, or `--threshold` for a diagnostic override. EAGLE always needs
 its calibrated lambda, even with a threshold override.
 
-Use `python -m scripts.evaluate_communities email ours` for Ours evaluation.
+Evaluation checks checkpoint and split metadata and keeps fingerprints for
+calibration, caches, and comparable query sets. It does not checksum every
+replayed snapshot or rescan Zebra's replay files before loading them. Run
+`sha256sum --strict -c SHA256SUMS` from `models/` for a manual catalog check.
+
+Use `python -m scripts.evaluate_communities Email Ours` for Ours evaluation.
 This replaces `community.ours eval`. Single-query commands remain available
 for inspecting BFS nodes and generated edges; their diagnostic timings are
 not the unified end-to-end query timing defined above.
@@ -233,14 +266,14 @@ snapshots in this mode. Scoring uses bounded batches and the number of pairs
 per snapshot grows quadratically with the number of observed nodes.
 
 ```bash
-python scripts/evaluate_communities.py email eagle_hybrid --full-graph-edge-f1 --max-samples 1
+python scripts/evaluate_communities.py Email EAGLE --full-graph-edge-f1 --max-samples 1
 python scripts/evaluate_communities_batch.py --full-graph-edge-f1 --dry-run
 ```
 
 ### Two-Stage Baseline F1 Evaluation
 
 To test with existing validation thresholds and EAGLE's calibrated lambda
-without refitting, use `python -m scripts.evaluate_baselines_two_stage --datasets email --use-calibration --device cuda:0`.
+without refitting, use `python -m scripts.evaluate_baselines_two_stage --datasets Email --use-calibration --device cuda:0`.
 
 ```bash
 python scripts/evaluate_baselines_two_stage.py --dry-run
@@ -262,8 +295,8 @@ is evaluated on sampled test edges and then on community queries.
 Each stage has a three-hour wall-time budget, including startup and shutdown.
 Incomplete validation never supplies a threshold. A timed-out community stage reports metrics over
 completed queries. The batch updates `thresholds.csv`, `comparison.csv`, and
-`summary.json` after each stage. Both CSVs include the stable `method` ID
-and its `display_name`, and mark missing checkpoints. Worker summaries and
+`summary.json` after each stage. Both CSVs use the canonical `dataset` and
+`method` names and mark missing checkpoints. Worker summaries and
 logs are under `<dataset>/<method>/<stage>/`.
 
 Use `--datasets` and `--methods` to run a subset. To resume into a new output

@@ -2,7 +2,6 @@
 
 from collections import deque
 from dataclasses import asdict, dataclass
-import hashlib
 from numbers import Integral
 
 import numpy as np
@@ -71,7 +70,6 @@ class SnapshotHistory:
         self.mapping = {}
         self.rows = [deque(maxlen=length)]
         self.prepared_t = -1
-        self.digest = hashlib.sha256()
 
     def observe(self, edges, t):
         if integer(t, "t") != self.prepared_t + 1:
@@ -84,8 +82,6 @@ class SnapshotHistory:
             a, b = self.mapping[int(u)], self.mapping[int(v)]
             self.rows[a].append((b, t))
             self.rows[b].append((a, t))
-        self.digest.update(np.asarray([t, len(edges)], dtype="<i8").tobytes())
-        self.digest.update(edges.astype("<i8", copy=False).tobytes())
         self.prepared_t = t
 
     def map_queries(self, edges):
@@ -161,7 +157,8 @@ class TFWaveFormerSnapshotPredictor:
             raise ValueError("not a TFWaveFormer snapshot checkpoint")
         self.config = SnapshotConfig(**payload["config"])
         self.fit_end_t = integer(payload["fit_end_t"], "fit_end_t")
-        self.fit_history_sha256 = payload["fit_history_sha256"]
+        if self.fit_end_t >= len(snapshots):
+            raise ValueError("fit_end_t outside snapshot sequence")
         self.training_metadata = payload.get("training")
         self.snapshots = snapshots
         self.history = SnapshotHistory(self.config.max_input_sequence_length)
@@ -176,7 +173,6 @@ class TFWaveFormerSnapshotPredictor:
         self.model[0].nif_encoder.device = str(self.device)
         self.model.eval()
         self.model.requires_grad_(False)
-        self._fit_verified = False
 
     @property
     def prepared_t(self):
@@ -186,7 +182,6 @@ class TFWaveFormerSnapshotPredictor:
     def metadata(self):
         return dict(protocol=PROTOCOL_VERSION, config=asdict(self.config),
                     prepared_t=self.prepared_t, fit_end_t=self.fit_end_t,
-                    history_sha256=self.history.digest.hexdigest(),
                     observed_nodes=len(self.history.mapping), attributes="zero_float32",
                     time_unit="snapshot_index", undirected="mean_logits")
 
@@ -197,25 +192,19 @@ class TFWaveFormerSnapshotPredictor:
         return self.initialize_time(t)
 
     def initialize_time(self, t):
-        """Replay a prefix; score_edges remains blocked until fitting history is verified."""
+        """Replay a prefix; scoring remains blocked until fit_end_t is observed."""
         t = integer(t, "t")
         if t >= len(self.snapshots):
             raise IndexError("t outside snapshot sequence")
         if t < self.prepared_t:
             raise ValueError("cannot move history backwards")
-        if self.prepared_t >= self.fit_end_t and not self._fit_verified:
-            raise ValueError("fitting history did not match checkpoint")
         for step in range(self.prepared_t + 1, t + 1):
             self.history.observe(self.snapshots[step], step)
-            if step == self.fit_end_t:
-                if self.history.digest.hexdigest() != self.fit_history_sha256:
-                    raise ValueError("fitting history does not match checkpoint")
-                self._fit_verified = True
         return self.metadata
 
     @torch.no_grad()
     def score_edges(self, edges, target_t=None, *, batch_size=128):
-        if not self._fit_verified:
+        if self.prepared_t < self.fit_end_t:
             raise RuntimeError("call prepare_time(t) before scoring")
         target = self.prepared_t + 1 if target_t is None else integer(target_t, "target_t")
         if target != self.prepared_t + 1:

@@ -36,25 +36,25 @@ DEFAULT_TEST_RATIO = 0.3
 TARGET_KS = [3, 4, 5, 6, 7]
 
 DATASET_VALID_KS = {
-    "email-Eu-core-temporal": [3, 4, 5, 6, 7],
+    "Email": [3, 4, 5, 6, 7],
     "sx-mathoverflow": [3, 4, 5, 6, 7],
-    "sx-askubuntu": [3, 4, 5, 6, 7],
+    "Ask-Ub": [3, 4, 5, 6, 7],
     "mooc": [3, 4, 5, 6, 7],
     "DBLP1": [3, 4, 5, 6, 7],
-    "wiki-talk-temporal": [3, 4, 5, 6, 7],
-    "sx-superuser": [3, 4, 5, 6, 7],
+    "Wiki-Talk": [3, 4, 5, 6, 7],
+    "Sup-User": [3, 4, 5, 6, 7],
 }
 
 # Recommended default slice configuration for each dataset. These values are
 # only used to locate already-generated time slices; they never re-bin raw data.
 DATASET_WINDOW = {
-    "email-Eu-core-temporal": WEEK,
+    "Email": WEEK,
     "sx-mathoverflow": 4 * WEEK,
-    "sx-askubuntu": 4 * WEEK,
+    "Ask-Ub": 4 * WEEK,
     "mooc": DAY,
     "DBLP1": YEAR,
-    "wiki-talk-temporal": MONTH,
-    "sx-superuser": 4 * WEEK,
+    "Wiki-Talk": MONTH,
+    "Sup-User": 4 * WEEK,
 }
 
 

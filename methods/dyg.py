@@ -35,12 +35,12 @@ class DyGFormerLinks:
         self.history = history
         self.recent = {}
         self.device = device
-        length, self.patch = {"mooc": (256, 8), "reddit": (64, 2),
-                              "lastfm": (512, 16)}.get(dataset, (32, 1))
+        length, self.patch = {"mooc": (256, 8), "Reddit": (64, 2),
+                              "LastFM": (512, 16)}.get(dataset, (32, 1))
         self.neighbors = length - 1
         self.config = dict(max_input_sequence_length=length, patch_size=self.patch,
                            time_feat_dim=100, channel_embedding_dim=50, num_heads=2,
-                           num_layers=2, dropout=.2 if dataset == "reddit" else .1)
+                           num_layers=2, dropout=.2 if dataset == "Reddit" else .1)
         zeros = np.zeros((1, 172), dtype=np.float32)
         backbone = DyGFormer(zeros, zeros, self, device=device, **self.config)
         backbone.neighbor_co_occurrence_encoder.count_nodes_appearances = (

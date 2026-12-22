@@ -20,7 +20,7 @@ from datasets.coreness_prediction_builder import (
 from datasets.dataset_builder import load_time_slice_manifest
 from datasets.indexed_slices import logical_slice_identity
 from datasets.snapshot_store import open_snapshot_store, SnapshotStore
-from methods.hybrid_coreness import (
+from methods.ours import (
     LayeredCommunityResult,
     layered_threshold_bfs,
     load_hybrid_coreness_model,

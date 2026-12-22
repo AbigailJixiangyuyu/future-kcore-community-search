@@ -51,14 +51,19 @@ def load_snapshot_edges(slices_dir):
     return SnapshotEdges(snapshots)
 
 
-def load_predictor(slices_dir, checkpoint, device="cpu", tfwaveformer_root=DEFAULT_ROOT):
+def load_predictor(slices_dir, checkpoint, device="cpu", tfwaveformer_root=DEFAULT_ROOT,
+                   *, dataset=None):
     runtime = load_runtime(tfwaveformer_root)
     predictor = runtime.TFWaveFormerSnapshotPredictor(
         load_snapshot_edges(slices_dir), checkpoint=checkpoint, device=device,
     )
-    train_end, fit_end = training_boundaries(len(predictor.snapshots))
+    count = len(predictor.snapshots)
+    train_end, fit_end = training_boundaries(count)
     metadata = predictor.training_metadata
     if (not metadata or metadata.get("split_rule") != CURRENT_SPLIT
-            or metadata.get("train_end_t") != train_end or predictor.fit_end_t != fit_end):
+            or metadata.get("train_end_t") != train_end or predictor.fit_end_t != fit_end
+            or metadata.get("snapshot_count") != count):
         raise ValueError("TFWaveFormer requires the current 70/15/15 training split")
+    if dataset is not None and metadata.get("dataset") not in (None, dataset):
+        raise ValueError("TFWaveFormer checkpoint dataset mismatch")
     return predictor

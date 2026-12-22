@@ -34,6 +34,7 @@ runs/
 wandb/
 # Local experiment metrics, logs, and other generated artifacts
 /results/
+/models/
 /model_cache/
 /logs/
 *.log

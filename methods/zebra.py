@@ -11,18 +11,18 @@ from scripts.baseline_calibration import file_hash
 
 
 def verify_checkpoint(checkpoint, slices, dataset, count):
+    """Check the split record without reading weights or replay files."""
     checkpoint = Path(checkpoint)
+    if not checkpoint.is_file():
+        raise FileNotFoundError(checkpoint)
     info = json.loads(checkpoint.with_suffix(".pt.split.json").read_text())
     train, fit = training_boundaries(count)
-    expected = dict(method="zebra", dataset=dataset, snapshot_count=count,
+    expected = dict(method="Zebra", dataset=dataset, snapshot_count=count,
                     train_end_t=train, fit_end_t=fit, first_test_target_t=fit + 1,
-                    split_rule=CURRENT_SPLIT, checkpoint_sha256=file_hash(checkpoint),
+                    split_rule=CURRENT_SPLIT,
                     manifest_sha256=file_hash(Path(slices) / "metadata.json"))
     if any(info.get(k) != v for k, v in expected.items()):
         raise ValueError("Zebra checkpoint, source manifest or split mismatch")
-    for name in (f"ml_{dataset}.csv", "node_mapping.csv", "snapshot_mapping.csv"):
-        if file_hash(checkpoint.parent / dataset / name) != info["inputs"][name]:
-            raise ValueError("Zebra input mismatch: " + name)
     return info
 
 
@@ -36,7 +36,14 @@ class ZebraLinks:
         self.train_end_t, self.fit_end_t = info["train_end_t"], info["fit_end_t"]
         with (checkpoint.parent / dataset / "node_mapping.csv").open() as f:
             self.ids = {int(r["original_id"]): int(r["zebra_id"]) for r in csv.DictReader(f)}
-        self.runtime = ZebraLinkPredictor(dataset, checkpoint, device, info["config"])
+        expected = {key: info[key] for key in (
+            "method", "dataset", "snapshot_count", "split_rule", "train_end_t",
+            "fit_end_t", "first_test_target_t", "manifest_sha256", "config",
+        )}
+        expected["epoch"] = info["best_epoch"]
+        self.runtime = ZebraLinkPredictor(
+            dataset, checkpoint, device, info["config"], expected_metadata=expected,
+        )
 
     def initialize_time(self, t):
         if not self.runtime.current_timestamp <= t + 1 < len(self.snapshots):

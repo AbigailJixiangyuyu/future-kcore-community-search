@@ -164,15 +164,13 @@ def main():
     parser = argparse.ArgumentParser(
         description="Build sliding time slices from data/<dataset>/<dataset>.csv"
     )
-    parser.add_argument("dataset", help="Dataset directory and standardized CSV name")
+    parser.add_argument("dataset", help="Formal dataset name, or directory and standardized CSV name")
     parser.add_argument("step_seconds", type=int, help="Distance between slice starts")
     parser.add_argument("window_seconds", type=int, help="Inclusive-start, exclusive-end slice length")
     args = parser.parse_args()
 
     try:
-        output_dir, manifest = build_time_slices(
-            args.dataset, args.step_seconds, args.window_seconds
-        )
+        output_dir, manifest = build_time_slices(args.dataset, args.step_seconds, args.window_seconds)
     except (FileNotFoundError, FileExistsError, ValueError) as error:
         parser.error(str(error))
 

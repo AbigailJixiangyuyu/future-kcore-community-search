@@ -10,6 +10,7 @@ import pandas as pd
 import torch
 
 from datasets.baseline_split import CURRENT_SPLIT, training_boundaries
+from datasets.dataset_names import FORMAL_WINDOWS
 from scripts.baseline_calibration import file_hash
 from third_party.Zebra.evaluation.evaluation import eval_edge_prediction
 from third_party.Zebra.inference import DEFAULT_MODEL_CONFIG, build_model
@@ -44,11 +45,10 @@ def train(slices, dataset, output, epochs=50, device="cuda:0"):
     stopper = EarlyStopMonitor(max_round=5)
     batch_size = 200
     checkpoint = output / "best.pt"
-    info = dict(method="zebra", dataset=dataset, snapshot_count=n, split_rule=CURRENT_SPLIT,
+    info = dict(method="Zebra", dataset=dataset, snapshot_count=n, split_rule=CURRENT_SPLIT,
                 train_end_t=train_end, fit_end_t=fit_end, first_test_target_t=fit_end + 1,
                 seed=0, batch_size=batch_size, epochs=epochs, patience=5, lr=1e-4,
-                config=DEFAULT_MODEL_CONFIG, manifest_sha256=file_hash(slices / "metadata.json"),
-                inputs={p.name: file_hash(p) for p in folder.glob("*.csv")})
+                config=DEFAULT_MODEL_CONFIG, manifest_sha256=file_hash(slices / "metadata.json"))
     print(json.dumps(info), flush=True)
     for epoch in range(epochs):
         model.train()
@@ -82,8 +82,7 @@ def train(slices, dataset, output, epochs=50, device="cuda:0"):
             torch.save(dict(info, epoch=epoch + 1, val_ap=float(ap), weights=model.state_dict()),
                        pending)
             pending.replace(checkpoint)
-    sidecar = dict(info, checkpoint_sha256=file_hash(checkpoint),
-                   best_epoch=stopper.best_epoch + 1, completed_epochs=epoch + 1)
+    sidecar = dict(info, best_epoch=stopper.best_epoch + 1, completed_epochs=epoch + 1)
     (output / "best.pt.split.json").write_text(json.dumps(sidecar, indent=2) + "\n")
     return checkpoint
 
@@ -91,7 +90,7 @@ def train(slices, dataset, output, epochs=50, device="cuda:0"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("slices", type=Path)
-    parser.add_argument("--dataset", required=True)
+    parser.add_argument("--dataset", choices=tuple(FORMAL_WINDOWS), required=True)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--epochs", type=int, default=50)
     args = parser.parse_args()

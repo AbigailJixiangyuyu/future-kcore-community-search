@@ -21,22 +21,25 @@ if str(ROOT) not in sys.path:
 # Reuse the prepared dataset locations, not inferred or rebuilt time windows.
 from scripts.baseline_training_batch import DATASETS, FORMAL_DATASETS
 from datasets.baseline_split import CURRENT_SPLIT
-from methods.baseline_names import DISPLAY_NAMES, FORMAL
+from methods.baseline_names import FORMAL
 from scripts.evaluation_timeout import (
     EVALUATION_TIMEOUT_SECONDS, EvaluationInterrupted, EvaluationTimedOut, evaluation_deadline,
 )
 from scripts.training_metrics import training_time_metrics
 
-METHODS = ("ours",) + FORMAL
+METHODS = ("Ours",) + FORMAL
 METRICS_PROTOCOL = "community_eval_v3_snapshot_prediction_cache"
 
 
 def resolve_spec(dataset, method, *, root=ROOT, checkpoint=None):
+    if dataset not in DATASETS:
+        raise ValueError("unknown dataset: " + dataset)
     if method not in METHODS:
         raise ValueError("unknown method: " + method)
     source, configuration = DATASETS[dataset]
     slices = root / "data" / source / "time_slices" / configuration
-    spec = {"dataset": dataset, "method": method, "slices_dir": str(slices.resolve()),
+    spec = {"dataset": dataset, "dataset_display_name": dataset,
+            "method": method, "display_name": method, "slices_dir": str(slices.resolve()),
             "checkpoint": None}
     candidates = {}
 
@@ -45,7 +48,24 @@ def resolve_spec(dataset, method, *, root=ROOT, checkpoint=None):
         if path.is_file():
             candidates[path] = {**spec, "checkpoint": str(path), **fields}
 
-    if method == "ours":
+    # The formal catalog includes completed runs delivered by either server.
+    folder = root / "models" / dataset / method
+    if method == "Ours":
+        if (folder / "status.json").is_file():
+            add(folder / "best.pt")
+    else:
+        record = folder / "training.json"
+        if record.is_file():
+            job = json.loads(record.read_text())
+            if (job.get("dataset"), job.get("method"), job.get("status"), job.get("split_rule")) != (
+                    dataset, method, "complete", CURRENT_SPLIT):
+                raise ValueError("invalid catalog training record: " + str(record))
+            fields = {"model_source": str(record.resolve())}
+            if method == "EAGLE":
+                fields["config"] = str((folder / "inference_config.json").resolve())
+            add(folder / ("best.pth" if method == "EAGLE" else "best.pt"), **fields)
+
+    if method == "Ours":
         for run in (root / "results").glob("ours_70_15_15_*"):
             add(run / (dataset + ".pt"))
         add(slices / "model_cache" / "hybrid_coreness.pt")
@@ -64,7 +84,7 @@ def resolve_spec(dataset, method, *, root=ROOT, checkpoint=None):
             if Path(job["slices_dir"]).resolve() != slices.resolve():
                 continue
             fields = {"model_source": str(job_path.resolve())}
-            if method == "eagle_hybrid":
+            if method == "EAGLE":
                 if not job.get("artifact"):
                     continue
                 fields["config"] = str(Path(job["artifact"]) / "inference_config.json")
@@ -98,21 +118,22 @@ def _resolve_args_spec(args):
         return spec
     if not spec["checkpoint"] or args.describe:
         return spec
-    from scripts.baseline_calibration import calibrate, calibration_path, file_hash, read_calibration
+    from scripts.baseline_calibration import calibrate, read_calibration
+    record = None
     if args.calibrate:
         import torch
         torch.set_num_threads(args.threads)
         device = args.device if args.device != "auto" else ("cuda:0" if torch.cuda.is_available() else "cpu")
-        calibrate(spec, device)
+        record = calibrate(spec, device)
     automatic = args.threshold is None
-    if automatic or args.method == "eagle_hybrid":
-        record = read_calibration(spec)
+    if automatic or args.method == "EAGLE":
+        if record is None:
+            record = read_calibration(spec)
         if automatic:
             args.threshold = record["threshold"]
-        spec.update(calibration_sha256=file_hash(calibration_path(spec)),
-                    threshold_calibrated=automatic, validation_f1=record["validation_f1"],
-                    validation_sample_sha256=record["sample_sha256"])
-        if args.method == "eagle_hybrid":
+        spec.update(calibrated_checkpoint_sha256=record["checkpoint_sha256"],
+                    threshold_calibrated=automatic, validation_f1=record["validation_f1"])
+        if args.method == "EAGLE":
             spec["lambda"] = record["lambda"]
     return spec
 
@@ -120,7 +141,7 @@ def _resolve_args_spec(args):
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", choices=tuple(DATASETS))
-    parser.add_argument("method", type=str.lower, choices=METHODS)
+    parser.add_argument("method", choices=METHODS)
     parser.add_argument("--device", default="auto", help="auto selects cuda:0 when available")
     parser.add_argument("--output-dir", type=Path, help="new/empty result directory")
     parser.add_argument("--checkpoint", type=Path,
@@ -195,7 +216,8 @@ def run_evaluation(args, *, spec=None):
     from datasets.baseline_eval import query_set_sha256
 
     summary = {
-        "dataset": args.dataset, "method": args.method, "status": "running",
+        "dataset": args.dataset, "dataset_display_name": args.dataset,
+        "method": args.method, "display_name": args.method, "status": "running",
         "metrics_protocol": METRICS_PROTOCOL,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "timing_clock": "perf_counter", "timing_scope": TIMING_SCOPE,
@@ -240,9 +262,10 @@ def run_evaluation(args, *, spec=None):
             summary.update(training_time_metrics({**summary, **spec}))
             if spec["checkpoint"] is None:
                 summary.update(status="missing_model", reason="no existing checkpoint found")
-                print("No model: {} x {}".format(args.dataset, DISPLAY_NAMES[args.method]), flush=True)
+                print("No model: {} x {}".format(summary["dataset_display_name"],
+                                                  summary["display_name"]), flush=True)
                 return 0
-            if args.method != "ours":
+            if args.method != "Ours":
                 summary.update(threshold=args.threshold, threshold_calibrated=spec.get("threshold_calibrated", False))
             samples, cohort = _cohort(spec, args)
             summary.update(cohort, planned_query_set_sha256=query_set_sha256(samples))
@@ -265,7 +288,8 @@ def run_evaluation(args, *, spec=None):
             summary["phase"] = "loading_model"
             persist()
             print("{} x {}: {} queries, checkpoint={}".format(
-                args.dataset, DISPLAY_NAMES[args.method], len(samples), spec["checkpoint"]), flush=True)
+                summary["dataset_display_name"], summary["display_name"],
+                len(samples), spec["checkpoint"]), flush=True)
             load_started = time.perf_counter()
             predictor = build_predictor(spec, device=device, threshold=args.threshold,
                                         batch_size=args.batch_size)
@@ -330,19 +354,19 @@ def main(argv=None):
     if args.calibrate and (args.method not in FORMAL or args.candidate_edge_f1_from):
         parser.error("calibration requires a formal baseline with no reference batch")
     def valid(value):
-        return math.isfinite(value) and value >= 0 and (args.method == "eagle_hybrid" or value <= 1)
+        return math.isfinite(value) and value >= 0 and (args.method == "EAGLE" or value <= 1)
     if args.threshold is not None and not valid(args.threshold):
         parser.error("invalid threshold for this model")
     if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:
         parser.error("timeout-seconds must be positive and finite")
-    if args.full_graph_edge_f1 and args.method == "ours":
+    if args.full_graph_edge_f1 and args.method == "Ours":
         parser.error("full-graph-edge-f1 supports link prediction baselines only")
     if args.pairs_per_class is not None and (not args.full_graph_edge_f1 or args.pairs_per_class < 1):
         parser.error("pairs-per-class must be positive and requires --full-graph-edge-f1")
     reference = None
     if args.candidate_edge_f1_from:
         from scripts import candidate_edge_f1
-        if args.method == "ours":
+        if args.method == "Ours":
             parser.error("candidate-edge-f1-from supports link prediction baselines only")
         if args.checkpoint is not None:
             parser.error("candidate-edge-f1-from already pins the reference checkpoint")

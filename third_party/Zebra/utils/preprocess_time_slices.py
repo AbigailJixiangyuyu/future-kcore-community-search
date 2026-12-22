@@ -174,7 +174,7 @@ def _write_edges_and_snapshot_mapping(
           slice_info.get("index", zebra_ts - 1),
           slice_info.get("start_ts", ""),
           slice_info.get("end_ts", ""),
-          slice_info["file"],
+          slice_info.get("file", ""),
           input_count,
           output_count,
           self_loop_count,

@@ -11,7 +11,7 @@ def training_time_metrics(spec):
     if not checkpoint:
         return dict(result, training_time_reason="no selected checkpoint")
     checkpoint = Path(checkpoint).resolve()
-    if spec["method"] == "ours":
+    if spec["method"] == "Ours":
         source = checkpoint.parent / "status.json"
     elif spec.get("model_source"):
         source = Path(spec["model_source"])
@@ -22,7 +22,7 @@ def training_time_metrics(spec):
         record = json.loads(source.read_text())
         if not isinstance(record, dict):
             raise ValueError("training record must be a JSON object")
-        if spec["method"] == "ours":
+        if spec["method"] == "Ours":
             record = record.get("jobs", {}).get(spec["dataset"])
             if not record:
                 raise ValueError("dataset missing from training record")

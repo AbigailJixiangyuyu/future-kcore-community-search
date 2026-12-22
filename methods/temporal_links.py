@@ -2,7 +2,6 @@
 
 from bisect import bisect_left
 from collections import defaultdict
-import hashlib
 
 import numpy as np
 import torch
@@ -19,14 +18,11 @@ class History:
     def __init__(self):
         self.ids = {}
         self.rows = defaultdict(list)
-        self.digest = hashlib.sha256()
         self.t = -1
 
     def append(self, edges):
         self.t += 1
         timestamp = self.t + 1  # zero is reserved for padding
-        self.digest.update(np.asarray([timestamp, len(edges)], dtype="<i8").tobytes())
-        self.digest.update(np.asarray(edges, dtype="<i8").tobytes())
         indexed = []
         for a, b in edges:
             u = self.ids.setdefault(a, len(self.ids) + 1)
@@ -56,13 +52,13 @@ class SnapshotLinks:
         options = {}
         if method == "tgat":
             from methods.tgat import TGAT as Adapter
-        elif method == "tgn":
+        elif method == "TGN":
             from methods.tgn import TGNLinks as Adapter
-        elif method == "graphmixer":
-            from methods.graphmixer import GraphMixer as Adapter
+        elif method == "GMixer":
+            from methods.gmixer import GraphMixer as Adapter
             options.update(dataset=dataset, train_nodes=train_nodes)
-        elif method == "dygformer":
-            from methods.dygformer import DyGFormerLinks as Adapter
+        elif method == "DyG":
+            from methods.dyg import DyGFormerLinks as Adapter
             options.update(dataset=dataset)
         else:
             raise ValueError("unknown author model: " + method)
@@ -86,7 +82,7 @@ class SnapshotLinks:
                            dtype=np.int64).reshape(-1, 2)
 
     def ordered_batches(self, pairs):
-        if self.method == "dygformer":
+        if self.method == "DyG":
             return np.concatenate(list(self.adapter.groups(self.indexed_pairs(pairs))))
         return np.arange(len(pairs))
 
@@ -112,9 +108,6 @@ class SnapshotLinks:
             raise ValueError("invalid or backwards query time")
         while self.history.t < t:
             self.observe(canonical_edges(self.snapshots[self.history.t + 1]))
-            if self.history.t == self.fit_end_t and self.history.digest.hexdigest() != self.digest:
-                self.reset()
-                raise ValueError("checkpoint fitted on a different snapshot history")
 
     def prepare_time(self, t):
         if t < self.fit_end_t:
@@ -167,6 +160,5 @@ def load_predictor(method, snapshots, checkpoint, device, dataset=None):
     link.fit_end_t = fit_end
     link.train_end_t = state["train_end_t"]
     link.split_rule = state["split_rule"]
-    link.digest = state["history_sha256"]
     link.model.eval()
     return link

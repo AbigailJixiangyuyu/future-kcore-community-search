@@ -35,7 +35,7 @@ class ZebraLinkPredictor:
   """Load Zebra parameters and expose history-aware, read-only edge scoring."""
 
   def __init__(self, dataset_name, checkpoint_path, device="cuda:0",
-               model_config=None, replay_batch_size=200):
+               model_config=None, replay_batch_size=200, *, expected_metadata=None):
     self.dataset_name = dataset_name
     self.checkpoint_path = Path(checkpoint_path).resolve()
     self.device = self._resolve_device(device)
@@ -55,13 +55,17 @@ class ZebraLinkPredictor:
       raise FileNotFoundError(
         "Zebra checkpoint not found: {}".format(self.checkpoint_path)
       )
+    checkpoint = torch.load(str(self.checkpoint_path), map_location="cpu")
+    if expected_metadata and any(
+      checkpoint.get(key) != value for key, value in expected_metadata.items()
+    ):
+      raise ValueError("Zebra weights do not match the split record")
     self.graph_df = pd.read_csv(data_path).sort_values(
       ["ts", "idx"], kind="stable"
     ).reset_index(drop=True)
     self._validate_graph_data()
 
     self.model = build_model(self.graph_df, config, self.device)
-    checkpoint = torch.load(str(self.checkpoint_path), map_location="cpu")
     self.model.load_state_dict(checkpoint["weights"], strict=True)
     self.model.eval()
     self.model.reset_timer()
