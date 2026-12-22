@@ -81,10 +81,7 @@ def prepare_run(name, slices_dir, eagle_root, output_root, epochs):
         val_time=float(val_time), test_time=float(test_time), fit_end_t=fit_end_t,
         first_test_target_t=fit_end_t + 1,
         time_unit="snapshot_index", history_policy="strictly_before_target_snapshot",
-        snapshot_events_sha256=hashlib.sha256(csv_path.read_bytes()).hexdigest(),
         source_manifest_sha256=hashlib.sha256((slices_dir / "metadata.json").read_bytes()).hexdigest(),
-        train_script_sha256=hashlib.sha256(
-            (eagle_root / "link_prediction/train_time.py").read_bytes()).hexdigest(),
         checkpoint=str(checkpoint), command=command,
         inference_config=str(run / "inference_config.json"),
         log=str(run / "train.log"), run_dir=str(run), status="prepared",

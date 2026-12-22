@@ -18,7 +18,6 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from methods.baseline_names import DISPLAY_NAMES
 from scripts import candidate_edge_f1, evaluate_communities as evaluator
 from scripts import full_graph_edge_f1
 from scripts.evaluation_timeout import EVALUATION_TIMEOUT_SECONDS, wait_for_evaluation
@@ -30,7 +29,7 @@ def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--datasets", nargs="+", choices=tuple(evaluator.DATASETS),
                         default=list(evaluator.FORMAL_DATASETS))
-    parser.add_argument("--methods", nargs="+", type=str.lower,
+    parser.add_argument("--methods", nargs="+",
                         choices=evaluator.METHODS)
     parser.add_argument("--output-dir", type=Path, help="new/empty batch result directory")
     parser.add_argument("--dry-run", action="store_true",
@@ -63,7 +62,7 @@ def selected_methods(args):
         return args.methods
     link_only = args.candidate_edge_f1_from or args.full_graph_edge_f1
     return [method for method in evaluator.METHODS
-            if not link_only or method != "ours"]
+            if not link_only or method != "Ours"]
 
 
 def metrics_protocol(args):
@@ -77,14 +76,12 @@ def _matching_calibration(args, result):
     if (args.candidate_edge_f1_from or result["method"] not in evaluator.FORMAL
             or args.threshold is not None):
         return True
-    from scripts.baseline_calibration import calibration_path, file_hash, read_calibration
+    from scripts.baseline_calibration import calibration_matches_result, read_calibration
     spec = evaluator.resolve_spec(result["dataset"], result["method"])
     if not spec["checkpoint"] or spec["checkpoint"] != result.get("checkpoint"):
         return False
     try:
-        record = read_calibration(spec)
-        return (result.get("threshold_calibrated") and record["threshold"] == result.get("threshold")
-                and result.get("calibration_sha256") == file_hash(calibration_path(spec)))
+        return calibration_matches_result(read_calibration(spec), result)
     except (OSError, ValueError, KeyError):
         return False
 
@@ -141,6 +138,9 @@ def plan_jobs(args):
             if not spec["checkpoint"]:
                 job["reason"] = "no existing checkpoint found"
             jobs.append(job)
+    for job in jobs:
+        job.update(dataset_display_name=job["dataset"],
+                   display_name=job["method"])
     return jobs
 
 
@@ -242,6 +242,8 @@ def _result(job, summary_path, *, exceeded, timeout_seconds, wall_s):
         result = full_graph_edge_f1.empty_summary(job, pairs_per_class=job.get("pairs_per_class"))
     elif exceeded:
         result = {"dataset": job["dataset"], "method": job["method"],
+                  "dataset_display_name": job["dataset"],
+                  "display_name": job["method"],
                   "metrics_protocol": evaluator.METRICS_PROTOCOL,
                   "completed_queries": 0, "checkpoint": job["checkpoint"],
                   "completed_snapshot_updates": 0, "total_snapshot_update_s": 0.0,
@@ -277,12 +279,13 @@ def run_batch(args, jobs):
     interrupted = False
     index = 0
     for job in jobs:
-        name = DISPLAY_NAMES[job["method"]]
+        name = job["method"]
+        dataset = job["dataset"]
         if job.get("reused"):
-            print("reuse: {} x {} ({})".format(job["dataset"], name, job["status"]), flush=True)
+            print("reuse: {} x {} ({})".format(dataset, name, job["status"]), flush=True)
             continue
         if job["status"] in ("skipped_missing_model", "skipped_no_community_score"):
-            print("skip: {} x {} ({})".format(job["dataset"], name, job["reason"]),
+            print("skip: {} x {} ({})".format(dataset, name, job["reason"]),
                   flush=True)
             continue
         index += 1
@@ -295,7 +298,7 @@ def run_batch(args, jobs):
                    summary=str(summary_path), log=str(log_path), command=command)
         _save(output, state)
         print("[{}/{}] {} x {} log={}".format(
-            index, state["planned_evaluations"], job["dataset"], name, log_path), flush=True)
+            index, state["planned_evaluations"], dataset, name, log_path), flush=True)
         job_started = time.perf_counter()
         try:
             # Wait and clean up the process group before starting the next model.
@@ -325,7 +328,7 @@ def run_batch(args, jobs):
                        wall_s=time.perf_counter() - job_started)
             _save(output, state)
         print("{} x {}: {}{}".format(
-            job["dataset"], name, job["status"],
+            dataset, name, job["status"],
             " (" + job["error"] + ")" if "error" in job else ""), flush=True)
         if interrupted:
             break
@@ -344,9 +347,9 @@ def main(argv=None):
     methods = selected_methods(args)
     if len(set(args.datasets)) != len(args.datasets) or len(set(methods)) != len(methods):
         parser.error("dataset and method selections must not contain duplicates")
-    if args.candidate_edge_f1_from and "ours" in methods:
+    if args.candidate_edge_f1_from and "Ours" in methods:
         parser.error("candidate-edge-f1-from supports baselines only")
-    if args.full_graph_edge_f1 and "ours" in methods:
+    if args.full_graph_edge_f1 and "Ours" in methods:
         parser.error("full-graph-edge-f1 supports baselines only")
     if args.pairs_per_class is not None and (not args.full_graph_edge_f1 or args.pairs_per_class < 1):
         parser.error("pairs-per-class must be positive and requires --full-graph-edge-f1")
@@ -355,7 +358,7 @@ def main(argv=None):
     if args.max_samples is not None and args.max_samples < 1:
         parser.error("max-samples must be positive")
     def valid(value):
-        return math.isfinite(value) and value >= 0 and (args.methods == ["eagle_hybrid"] or value <= 1)
+        return math.isfinite(value) and value >= 0 and (args.methods == ["EAGLE"] or value <= 1)
     if args.threshold is not None and not valid(args.threshold):
         parser.error("invalid threshold for selected models")
     if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:

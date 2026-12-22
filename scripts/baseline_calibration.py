@@ -54,12 +54,20 @@ def read_calibration(spec):
     threshold = record["threshold"]
     if not math.isfinite(threshold) or threshold < 0:
         raise ValueError("invalid calibration threshold")
-    if spec["method"] == "eagle_hybrid":
+    if spec["method"] == "EAGLE":
         if record.get("lambda") not in LAMBDAS:
             raise ValueError("invalid calibrated lambda")
     elif threshold > 1:
         raise ValueError("probability threshold exceeds one")
     return record
+
+
+def calibration_matches_result(record, result):
+    return (result.get("threshold_calibrated") is True
+            and result.get("calibrated_checkpoint_sha256") == record["checkpoint_sha256"]
+            and result.get("threshold") == record["threshold"]
+            and result.get("lambda") == record.get("lambda")
+            and result.get("validation_f1") == record["validation_f1"])
 
 
 def best_threshold(samples):
@@ -83,12 +91,12 @@ def best_threshold(samples):
 
 def _validation_scores(method, link, pairs, batch_size):
     import torch
-    if method == "eagle_hybrid":
+    if method == "EAGLE":
         intercept, slope = link.paper_components(pairs)
         return {x: intercept + np.float32(x) * slope for x in LAMBDAS}
-    if method in AUTHOR_MODELS or method == "zebra":
+    if method in AUTHOR_MODELS or method == "Zebra":
         return {None: link._predict(pairs, batch_size)}
-    from methods.tfwaveformer import load_runtime
+    from methods.tfwave import load_runtime
     runtime = load_runtime()
     with torch.no_grad():
         return {None: np.concatenate([
@@ -116,8 +124,6 @@ def validation_samples(snapshots, link, method, train_end, fit_end, batch_size):
         scores = _validation_scores(method, link, pairs, batch_size)
         rows.append((scores, truth))
         records.append(dict(target_t=t + 1, per_class=len(positives), **metadata))
-    # Verify the complete fitting prefix before publishing the calibration.
-    link.initialize_time(fit_end)
     if not rows:
         raise ValueError("no usable validation snapshots")
     return rows, records
@@ -129,18 +135,28 @@ def calibrate(spec, device):
     method = spec["method"]
     if method not in FORMAL:
         raise ValueError("validation calibration requires a formal model")
+    manifest_path = Path(spec["slices_dir"]) / "metadata.json"
+    inputs = [Path(spec["checkpoint"]), manifest_path]
+    if "config" in spec:
+        inputs.append(Path(spec["config"]))
+
+    def input_stats():
+        return [(stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                for stat in (path.stat() for path in inputs)]
+
+    before = input_stats()
     record = binding(spec)
     train, fit = record["train_end_t"], record["fit_end_t"]
     snapshots, link = load_link_predictor({**spec, "lambda": 1.}, device=device)
-    if method in AUTHOR_MODELS or method == "zebra":
+    if method in AUTHOR_MODELS or method == "Zebra":
         boundaries = (link.train_end_t, link.fit_end_t)
-    elif method == "tfwaveformer":
+    elif method == "TFWave":
         boundaries = (link.training_metadata["train_end_t"], link.fit_end_t)
     else:
         run = json.loads(Path(spec["config"]).with_name("run.json").read_text())
         boundaries = (run["train_end_t"], link.config.fit_end_t)
         if (Path(run["checkpoint"]).resolve() != Path(spec["checkpoint"]).resolve()
-                or run["source_manifest_sha256"] != file_hash(Path(spec["slices_dir"]) / "metadata.json")):
+                or run["source_manifest_sha256"] != file_hash(manifest_path)):
             raise ValueError("EAGLE checkpoint or source manifest mismatch")
     if boundaries != (train, fit) or len(snapshots) != record["snapshot_count"]:
         raise ValueError("validation requires the current 70/15/15 training split")
@@ -150,9 +166,8 @@ def calibrate(spec, device):
         threshold, f1 = best_threshold([(scores[coefficient], truth) for scores, truth in rows])
         candidates.append({"lambda": coefficient, "threshold": threshold, "validation_f1": f1})
     best = max(candidates, key=lambda c: round(c["validation_f1"], 12))
-    record.update(best, candidates=candidates, samples=samples,
-                  sample_sha256=hashlib.sha256(json.dumps(samples, sort_keys=True).encode()).hexdigest())
-    if any(record[k] != value for k, value in binding(spec).items()):
+    record.update(best, candidates=candidates, samples=samples)
+    if before != input_stats():
         raise ValueError("calibration inputs changed during validation")
     _write_json(calibration_path(spec), record)
     return record

@@ -21,10 +21,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts import evaluate_communities as evaluator, full_graph_edge_f1
-from scripts.baseline_calibration import calibration_path, file_hash, read_calibration
+from scripts.baseline_calibration import calibration_matches_result, calibration_path
 from scripts.evaluate_communities_batch import _run_evaluation
 from scripts.evaluation_timeout import FINALIZE_GRACE_SECONDS
-from methods.baseline_names import DISPLAY_NAMES, FORMAL
+from methods.baseline_names import FORMAL
 
 
 PROTOCOL = "two_stage_validation_f1_v2"
@@ -100,9 +100,10 @@ def _plan(args):
                 paths = [*dataset_paths, spec["checkpoint"]]
                 paths.extend(spec[key] for key in ("config", "model_source") if key in spec)
                 if args.use_calibration:
-                    read_calibration(spec)
-                    paths.append(calibration_path(spec))
-                    job["frozen_calibration_sha256"] = file_hash(calibration_path(spec))
+                    path = calibration_path(spec)
+                    if not path.is_file():
+                        raise FileNotFoundError(path)
+                    paths.append(path)
                 job.update(input_files=_fingerprints(paths),
                            sweep={"status": "pending"}, community={"status": "pending"})
             jobs.append(job)
@@ -155,16 +156,18 @@ def _read_result(job, stage, run):
         model_fields = ("checkpoint", "config")
         if any(result.get(key) != job.get(key) for key in model_fields):
             raise ValueError("worker summary does not match the pinned model")
-        digest = file_hash(calibration_path(job))
-        if (not result.get("threshold_calibrated") or result.get("calibration_sha256") != digest
-                or job.get("frozen_calibration_sha256", digest) != digest
-                or (stage == "community" and job["sweep"]["calibration_sha256"] != digest)):
+        calibration = json.loads(calibration_path(job).read_text())
+        if not calibration_matches_result(calibration, result):
             raise ValueError("validation calibration missing or changed")
-        stage_result.update(calibration_sha256=digest, threshold=result["threshold"],
+        stage_result.update(calibrated_checkpoint_sha256=result["calibrated_checkpoint_sha256"],
+                            threshold=result["threshold"],
                             validation_f1=_score(result["validation_f1"]),
                             coefficient=result.get("lambda"))
-        if stage == "community" and result.get("threshold") != job["selected_threshold"]:
-            raise ValueError("community threshold differs from the sweep selection")
+        if stage == "community" and any(
+            stage_result[key] != job["sweep"].get(key)
+            for key in ("threshold", "coefficient", "calibrated_checkpoint_sha256")
+        ):
+            raise ValueError("community calibration differs from the sweep selection")
     if completed:
         if stage == "sweep":
             if result.get("pairs_per_class") != PAIRS_PER_CLASS:
@@ -232,7 +235,8 @@ def _persist(output, state):
     for job in state["jobs"]:
         sweep, community = job["sweep"], job["community"]
         common = dict(dataset=job["dataset"], method=job["method"],
-                      display_name=DISPLAY_NAMES[job["method"]],
+                      dataset_display_name=job["dataset"],
+                      display_name=job["method"],
                       sweep_status=sweep["status"], completed_snapshots=sweep.get("completed"),
                       planned_snapshots=job["planned_snapshots"])
         thresholds.append({**common, "threshold": job.get("selected_threshold"),
@@ -309,7 +313,8 @@ def _run(output, state):
                 if job[stage]["status"] != "pending":
                     continue
                 label = "[{}/{}] {} x {} {}".format(
-                    index, len(jobs), job["dataset"], DISPLAY_NAMES[job["method"]], stage)
+                    index, len(jobs), job["dataset"],
+                    job["method"], stage)
                 print(label + " started", flush=True)
                 _evaluate(output, state, job, stage)
                 if stage == "sweep":
@@ -348,7 +353,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--datasets", nargs="+", choices=tuple(evaluator.DATASETS),
                         default=list(evaluator.FORMAL_DATASETS))
-    parser.add_argument("--methods", nargs="+", type=str.lower,
+    parser.add_argument("--methods", nargs="+",
                         choices=METHODS, default=list(METHODS))
     parser.add_argument("--smoke-batch", type=Path,
                         help="pin isolated one-epoch checkpoints; test one snapshot and ten queries")

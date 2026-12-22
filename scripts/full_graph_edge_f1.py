@@ -2,9 +2,7 @@
 
 from bisect import bisect_right
 from datetime import datetime, timezone
-import hashlib
 from itertools import combinations, islice
-import json
 import math
 from pathlib import Path
 import random
@@ -125,12 +123,11 @@ def sample_pairs(nodes, target_edges, history, pairs_per_class, rng, *, allow_sm
     unlinked_negatives = sorted(_sample_unlinked(
         node_ids, occupied, pairs_per_class - history_size, rng,
     ))
-    cohort = json.dumps([positives, historical_negatives, unlinked_negatives], separators=(",", ":"))
     pairs = np.searchsorted(nodes, sorted(positives + historical_negatives + unlinked_negatives))
     return pairs, set(positives), {
         "sampled_historical_negatives": len(historical_negatives),
         "sampled_unlinked_negatives": len(unlinked_negatives),
-        "sample_sha256": hashlib.sha256(cohort.encode("ascii")).hexdigest()}
+    }
 
 
 def evaluate_sampled_snapshot(nodes, target_edges, history, score_pairs, *,

@@ -19,19 +19,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from datasets.dataset_names import FORMAL_WINDOWS
 from scripts.training_timeout import TRAINING_TIMEOUT_SECONDS, wait_for_training
 
-DATASETS = {
-    "email": "data/email-Eu-core-temporal/time_slices/step_302400_window_604800",
-    "reddit": "data/reddit/time_slices/step_86400_window_259200",
-    "lastfm": "data/lastfm/time_slices/step_604800_window_2419200",
-    "sx-askubuntu": "data/sx-askubuntu/time_slices/step_604800_window_2419200",
-    "sx-superuser": "data/sx-superuser/time_slices/step_604800_window_2419200",
-    "wiki-talk-temporal": "data/wiki-talk-temporal/time_slices/step_259200_window_604800",
-    "sx-stackoverflow": "data/sx-stackoverflow/time_slices/step_604800_window_2419200",
-    "tgbl-coin": "data/tgbl-coin/time_slices/step_86400_window_86400",
-}
-DEFAULT_DATASETS = ("reddit", "lastfm", "sx-askubuntu", "sx-superuser")
+DATASETS = {name: f"data/{name}/time_slices/{window}" for name, window in FORMAL_WINDOWS.items()}
+DEFAULT_DATASETS = ("Reddit", "LastFM", "Ask-Ub", "Sup-User")
 MIN_FREE_BYTES = 4 * 1024 ** 3
 
 
@@ -48,7 +40,7 @@ def _save(run_dir, state):
 
 def _validate(name, slices_dir, output, snapshot_count):
     from datasets.coreness_prediction_builder import prediction_split_config
-    from methods.hybrid_coreness import load_hybrid_coreness_model
+    from methods.ours import load_hybrid_coreness_model
     import torch
 
     model, checkpoint = load_hybrid_coreness_model(output, device="cpu")
@@ -96,6 +88,7 @@ def launch(datasets=None, *, start=True):
         count = len(load_time_slice_manifest(slices)["slices"])
         jobs[name] = {
             "status": "queued",
+            "dataset_display_name": name,
             "timeout_seconds": TRAINING_TIMEOUT_SECONDS,
             "slices_dir": str(slices),
             "split_config": prediction_split_config(count),
@@ -209,6 +202,8 @@ def main():
         subparsers.add_parser(action).add_argument("run_dir", type=Path)
     args = parser.parse_args()
     if args.command == "launch":
+        if len(set(args.datasets)) != len(args.datasets):
+            parser.error("dataset selection must not contain duplicates")
         launch(args.datasets)
     elif args.command == "status":
         status(args.run_dir)

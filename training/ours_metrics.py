@@ -3,7 +3,7 @@
 import numpy as np
 import torch
 
-from methods.hybrid_coreness import cumulative_ordinal_targets
+from methods.ours import cumulative_ordinal_targets
 from training.ours_features import _model_batch
 
 

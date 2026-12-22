@@ -16,7 +16,7 @@ from datasets.coreness_prediction_builder import (
     prediction_split_config,
 )
 from datasets.dataset_builder import build_snapshots
-from methods.hybrid_coreness import (
+from methods.ours import (
     CHECKPOINT_ARCHITECTURE,
     ORDINAL_OBJECTIVE,
     HybridCorenessPredictor,

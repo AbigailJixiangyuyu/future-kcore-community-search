@@ -11,7 +11,8 @@ from torch.nn.functional import binary_cross_entropy_with_logits
 from datasets.baseline_split import CURRENT_SPLIT, training_boundaries
 from datasets.dataset_builder import build_snapshots
 from methods.temporal_links import SnapshotLinks, canonical_edges
-from methods.baseline_names import AUTHOR_MODELS, DISPLAY_NAMES
+from datasets.dataset_names import FORMAL_WINDOWS
+from methods.baseline_names import AUTHOR_MODELS
 
 
 def examples(edges, ids, rng):
@@ -48,7 +49,7 @@ def run_epoch(link, optimizer, train_end, fit_end, batch_size, seed, epoch):
         sample = examples(edges, link.history.ids, rng)
         if sample is not None:
             pairs, labels = sample
-            if link.method == "dygformer":
+            if link.method == "DyG":
                 order = link.ordered_batches(pairs)
                 pairs, labels = pairs[order], labels[order]
             if training:
@@ -62,7 +63,7 @@ def run_epoch(link, optimizer, train_end, fit_end, batch_size, seed, epoch):
                     if training:
                         # TGN's GRU update is shared by all batches of this target.
                         (loss / len(labels)).backward(
-                            retain_graph=link.method == "tgn" and end < len(labels))
+                            retain_graph=link.method == "TGN" and end < len(labels))
                     sums[phase] += loss.item()
             counts[phase] += len(labels)
             if training:
@@ -71,7 +72,7 @@ def run_epoch(link, optimizer, train_end, fit_end, batch_size, seed, epoch):
         with torch.set_grad_enabled(t < train_end):
             link.observe(edges)
         if t == train_end or t == fit_end or (t + 1) % 10 == 0:
-            print(f"{DISPLAY_NAMES[link.method]} epoch={epoch} phase={phase} snapshot={t}/{fit_end} "
+            print(f"{link.method} epoch={epoch} phase={phase} snapshot={t}/{fit_end} "
                   f"examples={counts[phase]}", flush=True)
     if not all(counts.values()):
         raise ValueError("need known-node links and nonedges in both training and validation")
@@ -83,7 +84,7 @@ def train(method, snapshots, output, *, device, epochs=50, batch_size=128, seed=
     train_end, fit_end = training_boundaries(len(snapshots))
     torch.manual_seed(seed)
     train_nodes = None
-    if method == "graphmixer":
+    if method == "GMixer":
         train_nodes = len({n for t in range(train_end + 1)
                            for edge in canonical_edges(snapshots[t]) for n in edge})
     link = SnapshotLinks(method, snapshots, device, dataset=dataset, train_nodes=train_nodes)
@@ -92,7 +93,7 @@ def train(method, snapshots, output, *, device, epochs=50, batch_size=128, seed=
     best, best_epoch = float("inf"), 0
     for epoch in range(1, epochs + 1):
         loss = run_epoch(link, optimizer, train_end, fit_end, batch_size, seed, epoch)
-        print(DISPLAY_NAMES[method], epoch, loss, flush=True)
+        print(method, epoch, loss, flush=True)
         if not all(np.isfinite(value) for value in loss.values()):
             raise ValueError("non-finite loss")
         if loss["val"] < best:
@@ -104,7 +105,6 @@ def train(method, snapshots, output, *, device, epochs=50, batch_size=128, seed=
                 "seed": seed, "epoch": epoch, "loss": loss, "batch_size": batch_size,
                 "snapshot_count": len(snapshots), "split_rule": CURRENT_SPLIT,
                 "train_end_t": train_end, "fit_end_t": fit_end,
-                "history_sha256": link.history.digest.hexdigest(),
                 "weights": {k: v.detach().cpu() for k, v in link.parameters().items()},
             }, output / "pending.pt")
             os.replace(output / "pending.pt", output / "best.pt")
@@ -116,7 +116,7 @@ def train(method, snapshots, output, *, device, epochs=50, batch_size=128, seed=
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("method", choices=AUTHOR_MODELS)
-    parser.add_argument("--dataset")
+    parser.add_argument("--dataset", choices=tuple(FORMAL_WINDOWS))
     parser.add_argument("slices_dir", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0")

@@ -18,27 +18,19 @@ ROOT = Path(__file__).resolve().parents[1]
 BASELINES = ROOT / "third_party"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-DATASETS = {
-    "lastfm": ("lastfm", "step_604800_window_2419200"),
-    "reddit": ("reddit", "step_86400_window_259200"),
-    "sx-askubuntu": ("sx-askubuntu", "step_604800_window_2419200"),
-    "sx-superuser": ("sx-superuser", "step_604800_window_2419200"),
-    "mooc": ("mooc", "step_43200_window_86400"),
-    "email": ("email-Eu-core-temporal", "step_302400_window_604800"),
-    "wiki-talk-temporal": ("wiki-talk-temporal", "step_259200_window_604800"),
-    "sx-stackoverflow": ("sx-stackoverflow", "step_604800_window_2419200"),
-    "tgbl-coin": ("tgbl-coin", "step_86400_window_86400"),
-}
-# Keep historical data addressable for explicit checkpoint inspection.
-FORMAL_DATASETS = tuple(name for name in DATASETS if name != "mooc")
-DEFAULT_DATASETS = ("email", "reddit", "lastfm", "wiki-talk-temporal")
-from methods.baseline_names import AUTHOR_MODELS, DISPLAY_NAMES, FORMAL
-
-METHODS = FORMAL
-MIN_FREE_BYTES = 4 * 1024 ** 3
 
 from datasets.baseline_split import CURRENT_SPLIT, training_boundaries
+from datasets.dataset_names import FORMAL_WINDOWS
+from methods.baseline_names import AUTHOR_MODELS, FORMAL
 from scripts.training_timeout import TRAINING_TIMEOUT_SECONDS, wait_for_training
+
+DATASETS = {name: (name, window) for name, window in FORMAL_WINDOWS.items()}
+# Keep historical data addressable for explicit checkpoint inspection.
+DATASETS["mooc"] = ("mooc", "step_43200_window_86400")
+FORMAL_DATASETS = tuple(FORMAL_WINDOWS)
+DEFAULT_DATASETS = ("Email", "Reddit", "LastFM", "Wiki-Talk")
+METHODS = FORMAL
+MIN_FREE_BYTES = 4 * 1024 ** 3
 
 
 def _write_json(path, payload):
@@ -75,7 +67,7 @@ def _train(job, job_path):
                PYTHONUNBUFFERED="1")
 
     epochs = 1 if job.get("smoke") else 50
-    if method == "eagle_hybrid":
+    if method == "EAGLE":
         from training.baselines.eagle_hybrid import prepare_run
 
         run, metadata = prepare_run(dataset, slices, BASELINES / "EAGLE", output.parent, epochs)
@@ -83,14 +75,14 @@ def _train(job, job_path):
         _run(metadata["command"], run, env=env)
         if not Path(metadata["checkpoint"]).is_file():
             raise FileNotFoundError("EAGLE did not produce its trained checkpoint")
-    elif method == "zebra":
+    elif method == "Zebra":
         _run([sys.executable, "-u", "-m", "training.baselines.zebra", slices,
               "--dataset", dataset, "--output-dir", output, "--epochs", epochs], ROOT, env=env)
         from methods.zebra import verify_checkpoint
         checkpoint = output / "best.pt"
         info = verify_checkpoint(checkpoint, slices, dataset, job["snapshot_count"])
         _update(job_path, artifact=str(output), checkpoint=str(checkpoint),
-                checkpoint_sha256=info["checkpoint_sha256"], best_epoch=info["best_epoch"])
+                best_epoch=info["best_epoch"])
     elif method in AUTHOR_MODELS:
         _run([sys.executable, "-u", "-m", "training.baselines.temporal_links",
               method, slices, "--output-dir", output,
@@ -99,12 +91,12 @@ def _train(job, job_path):
         if not (output / "best.pt").is_file():
             raise FileNotFoundError(method + " did not produce its trained checkpoint")
         _update(job_path, artifact=str(output), checkpoint=str(output / "best.pt"))
-    elif method == "tfwaveformer":
+    elif method == "TFWave":
         _run([sys.executable, "-u", "-m", "training.baselines.tfwaveformer", slices,
               "--output-dir", output, "--device", "cuda:0", "--epochs", "30",
               "--patience", "5", "--threads", "2"], ROOT, env=env)
         if not (output / "best.pt").is_file():
-            raise FileNotFoundError("TFWaveFormer did not produce its trained checkpoint")
+            raise FileNotFoundError("TFWave did not produce its trained checkpoint")
         _update(job_path, artifact=str(output), checkpoint=str(output / "best.pt"))
     else:
         raise ValueError("unknown method: " + method)
@@ -121,10 +113,10 @@ def worker(job_path):
         _update(job_path, status="running", pid=os.getpid(), pgid=os.getpgrp(),
                 started_at=job.get("started_at", datetime.now(timezone.utc).isoformat()))
         print("running on cuda:0: {} {} ({} bytes free)".format(
-            DISPLAY_NAMES[job["method"]], job["dataset"], free), flush=True)
+            job["method"], job["dataset"], free), flush=True)
         _train(job, job_path)
         _update(job_path, status="complete", finished_at=datetime.now(timezone.utc).isoformat())
-        print("complete: {} {}".format(DISPLAY_NAMES[job["method"]], job["dataset"]), flush=True)
+        print("complete: {} {}".format(job["method"], job["dataset"]), flush=True)
     except BaseException as error:
         traceback.print_exc()
         _update(job_path, status="failed", error="{}: {}".format(
@@ -162,13 +154,12 @@ def run_batch(batch):
                             error="training exceeded {} seconds".format(TRAINING_TIMEOUT_SECONDS),
                             returncode=process.returncode,
                             finished_at=datetime.now(timezone.utc).isoformat())
-                    print("{} {}: timed_out".format(DISPLAY_NAMES[job["method"]], job["dataset"]), flush=True)
+                    print("{} {}: timed_out".format(job["method"], job["dataset"]), flush=True)
                     continue
             if code and json.loads(Path(path).read_text())["status"] != "failed":
                 _update(path, status="failed", error="worker exited {}".format(
                     code), finished_at=datetime.now(timezone.utc).isoformat())
-            print("{} {}: {}".format(DISPLAY_NAMES[job["method"]], job["dataset"], code),
-                  flush=True)
+            print("{} {}: {}".format(job["method"], job["dataset"], code), flush=True)
         jobs = [json.loads(Path(path).read_text()) for path in manifest["jobs"]]
         _update(manifest_path, status="complete" if all(
             job["status"] == "complete" for job in jobs) else "finished_with_failures",
@@ -196,8 +187,8 @@ def launch(dataset_names=None, method_names=None, *, start=True, jobs=None, smok
     dataset_names = _select(dataset_names, FORMAL_DATASETS, "dataset")
     method_names = _select(METHODS if method_names is None else method_names,
                            METHODS, "method")
-    if smoke and "tfwaveformer" in method_names:
-        raise ValueError("smoke does not support tfwaveformer")
+    if smoke and "TFWave" in method_names:
+        raise ValueError("smoke does not support TFWave")
     if jobs is not None:
         jobs = tuple(jobs)
         if not jobs or len(set(jobs)) != len(jobs):
@@ -231,6 +222,7 @@ def launch(dataset_names=None, method_names=None, *, start=True, jobs=None, smok
             path = batch / "jobs" / (name + ".json")
             log = batch / "logs" / (name + ".log")
             _write_json(path, dict(method=method, dataset=dataset,
+                        display_name=method, dataset_display_name=dataset,
                         snapshot_count=count, test_start_t=test_start,
                         slices_dir=str(slices), batch_dir=str(batch),
                         log=str(log), split_rule=CURRENT_SPLIT, status="scheduled", smoke=smoke,
@@ -256,13 +248,14 @@ def status(batch):
     manifest = json.loads((batch / "manifest.json").read_text())
     for path in manifest["jobs"]:
         job = json.loads(Path(path).read_text())
-        name = DISPLAY_NAMES[job["method"]]
+        name = job["method"]
+        dataset = job["dataset"]
         if job.get("reused_checkpoint") and job["status"] == "complete":
             print("reused {:21} {:17} source_status={} {}".format(
-                name, job["dataset"], job["source_status"], job["reused_checkpoint"]))
+                name, dataset, job["source_status"], job["reused_checkpoint"]))
             continue
         print("{} {:21} {:17} pid={} {}".format(
-            job["status"], name, job["dataset"], job.get("pid", "-"),
+            job["status"], name, dataset, job.get("pid", "-"),
             job.get("error", job.get("checkpoint", ""))))
 
 
@@ -283,9 +276,17 @@ def main():
     args = parser.parse_args()
     if args.command == "launch":
         if args.job:
-            pairs = [tuple(value.split(":")) for value in args.job]
-            if any(len(pair) != 2 for pair in pairs):
-                parser.error("--job must be DATASET:METHOD")
+            pairs = []
+            for value in args.job:
+                dataset, separator, method = value.partition(":")
+                if not separator or not dataset or not method or ":" in method:
+                    parser.error("--job must be DATASET:METHOD")
+                pair = dataset, method
+                if pair[0] not in FORMAL_DATASETS or pair[1] not in METHODS:
+                    parser.error("unknown dataset or method in --job: " + value)
+                if pair in pairs:
+                    parser.error("duplicate --job: " + value)
+                pairs.append(pair)
             launch(list(dict.fromkeys(dataset for dataset, _ in pairs)),
                    list(dict.fromkeys(method for _, method in pairs)), jobs=pairs, smoke=args.smoke)
         else:

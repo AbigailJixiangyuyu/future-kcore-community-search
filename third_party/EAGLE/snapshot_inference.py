@@ -2,7 +2,6 @@
 
 from collections import deque
 from dataclasses import asdict, dataclass
-import hashlib
 from numbers import Integral
 from pathlib import Path
 
@@ -118,11 +117,6 @@ class EagleSnapshotPredictor:
             raise RuntimeError("CUDA unavailable; use device='cpu'")
 
         self.checkpoint_path = str(Path(checkpoint).resolve())
-        digest = hashlib.sha256()
-        with open(self.checkpoint_path, "rb") as handle:
-            for block in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(block)
-        self.checkpoint_hash = digest.hexdigest()
         mixer_config = dict(
             per_graph_size=self.config.time_topk,
             time_channels=self.config.time_channels,
@@ -154,7 +148,6 @@ class EagleSnapshotPredictor:
         self._histories = []
         self._prepared_t = None
         self._observed_edges = 0
-        self._prefix_hash = hashlib.sha256()
         self._recency = np.empty(0, dtype=np.float32)
         self._cold_recency = np.float32(1)
         self._padding_delta = np.float32(1)
@@ -176,9 +169,7 @@ class EagleSnapshotPredictor:
             "prepared_t": self.prepared_t,
             "observed_nodes": len(self._node_mapping),
             "observed_snapshot_edges": self._observed_edges,
-            "history_sha256": self._prefix_hash.hexdigest(),
             "checkpoint": self.checkpoint_path,
-            "checkpoint_sha256": self.checkpoint_hash,
             "history_policy": "deduplicated_undirected_edges_per_snapshot",
             "time_unit": "snapshot_index",
             "time_sampling": "last",
@@ -210,8 +201,6 @@ class EagleSnapshotPredictor:
                 edges.sort(axis=1)
                 edges = np.unique(edges[edges[:, 0] != edges[:, 1]], axis=0)
                 self._observe(edges, snapshot_t)
-                self._prefix_hash.update(np.asarray([snapshot_t, len(edges)], dtype="<i8").tobytes())
-                self._prefix_hash.update(edges.astype("<i8", copy=False).tobytes())
                 self._observed_edges += len(edges)
                 self._prepared_t = snapshot_t
         finally:

@@ -10,7 +10,6 @@ import random
 import time
 import traceback
 
-from methods.baseline_names import DISPLAY_NAMES
 from scripts.evaluation_timeout import (
     EvaluationInterrupted, EvaluationTimedOut, evaluation_deadline,
 )
@@ -26,7 +25,7 @@ def load_reference_jobs(path):
     jobs = {}
     for job in batch["jobs"]:
         dataset, method = job["dataset"], job["method"]
-        if method == "ours":
+        if method == "Ours":
             continue
         key = (dataset, method)
         if key in jobs:
@@ -50,7 +49,7 @@ def load_reference_jobs(path):
         for name in ("slices_dir", "snapshot_count", "start_t", "max_samples", "threshold",
                      "seed", "threads", "inference_batch_size", "device"):
             spec[name] = result[name]
-        for name in ("config", "lambda", "calibration_sha256"):
+        for name in ("config", "lambda"):
             if name in result:
                 spec[name] = result[name]
 
@@ -117,7 +116,9 @@ def aggregate(records, reference, actual_hash):
 
 
 def empty_summary(job):
-    summary = dict(job, metrics_protocol=PROTOCOL, completed_queries=0,
+    summary = dict(job, dataset_display_name=job["dataset"],
+                   display_name=job["method"],
+                   metrics_protocol=PROTOCOL, completed_queries=0,
                    completed_query_time_count=0, query_set_sha256=EMPTY_QUERY_HASH)
     reference = job.get("community_reference")
     if reference:
@@ -177,7 +178,8 @@ def run(job, output, *, device, timeout_seconds, write_json):
             torch.set_num_threads(job["threads"])
             persist()
             print("{} x {}: {} reference queries, checkpoint={}".format(
-                job["dataset"], DISPLAY_NAMES[job["method"]], len(queries), job["checkpoint"]), flush=True)
+                summary["dataset_display_name"], summary["display_name"],
+                len(queries), job["checkpoint"]), flush=True)
             predictor = build_predictor(job, device=device, threshold=job["threshold"],
                                         batch_size=job["inference_batch_size"])
             summary["phase"] = "initializing_history"
