@@ -8,20 +8,18 @@ which keeps the temporal transition graph acyclic and prevents future leakage.
 """
 
 from array import array
-from bisect import bisect_left, bisect_right
-from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from bisect import bisect_right
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Optional
 
 import numpy as np
-from numba import njit, prange
+from numba import get_num_threads, get_thread_id, njit, prange
+from scipy.sparse import csr_matrix
 
-from methods.h_index_representation import (
-    MAX_STRUCTURE_ORDER,
-    cached_structure_representation,
-    structure_representation,
-)
+from datasets.snapshot_topology import snapshot_csr
+
+
+_MAX_WORKER_HASH_CAPACITY = 1 << 16
 
 
 @dataclass(frozen=True)
@@ -36,7 +34,7 @@ class TemporalInfluence:
 
 @njit(inline="always")
 def _insert_temporal_candidate(
-    hash_nodes, hash_times, hash_scores, node, time, score
+    occupied, count, hash_nodes, hash_times, hash_scores, node, time, score
 ):
     """Insert or aggregate one ``(node, time)`` candidate."""
     mask = len(hash_times) - 1
@@ -46,10 +44,11 @@ def _insert_temporal_candidate(
             hash_nodes[slot] = node
             hash_times[slot] = time
             hash_scores[slot] = score
-            return
+            occupied[count] = slot
+            return count + 1
         if hash_nodes[slot] == node and hash_times[slot] == time:
             hash_scores[slot] += score
-            return
+            return count
         slot = (slot + 1) & mask
 
 
@@ -76,10 +75,12 @@ def _update_source_rows(
     state_scores,
     state_lengths,
     norms,
+    last_times,
     snapshot_time,
     alpha,
     beta,
     min_score,
+    workers,
     output_nodes,
     output_times,
     output_scores,
@@ -88,13 +89,28 @@ def _update_source_rows(
 ):
     """Update active sources independently from the preceding state."""
     width = state_nodes.shape[1]
+    max_degree = np.max(adjacency_offsets[1:] - adjacency_offsets[:-1])
+    max_entries = width + max_degree * (1 + width)
+    worker_capacity = 1
+    while worker_capacity < min(2 * max_entries, _MAX_WORKER_HASH_CAPACITY):
+        worker_capacity *= 2
+    worker_nodes = np.empty((workers, worker_capacity), dtype=np.int64)
+    worker_times = np.full((workers, worker_capacity), -1, dtype=np.int32)
+    worker_scores = np.empty((workers, worker_capacity), dtype=np.float32)
+    worker_occupied = np.empty((workers, worker_capacity // 2), dtype=np.int64)
+
     for source_position in prange(len(active_rows)):
         source_row = active_rows[source_position]
         edge_start = adjacency_offsets[source_position]
         edge_end = adjacency_offsets[source_position + 1]
         degree = edge_end - edge_start
-        old_norm = norms[source_row]
-        new_norm = beta * old_norm + np.float32(degree)
+        history_norm = norms[source_row]
+        if history_norm > 0.0:
+            # Inactive snapshots leave normalized scores unchanged, but age their mass.
+            elapsed = snapshot_time - last_times[source_row]
+            decay = beta if elapsed == 1 else np.float32(beta ** elapsed)
+            history_norm *= decay
+        new_norm = history_norm + np.float32(degree)
         output_norms[source_position] = new_norm
 
         candidate_count = state_lengths[source_row]
@@ -105,15 +121,25 @@ def _update_source_rows(
         hash_capacity = 1
         while hash_capacity < 2 * candidate_count:
             hash_capacity *= 2
-        hash_nodes = np.zeros(hash_capacity, dtype=np.int64)
-        hash_times = np.full(hash_capacity, -1, dtype=np.int32)
-        hash_scores = np.zeros(hash_capacity, dtype=np.float32)
+        if hash_capacity <= worker_capacity:
+            worker = get_thread_id()
+            hash_nodes = worker_nodes[worker, :hash_capacity]
+            hash_times = worker_times[worker, :hash_capacity]
+            hash_scores = worker_scores[worker, :hash_capacity]
+            occupied = worker_occupied[worker]
+        else:
+            # A large hub should not enlarge every worker's workspace.
+            hash_nodes = np.empty(hash_capacity, dtype=np.int64)
+            hash_times = np.full(hash_capacity, -1, dtype=np.int32)
+            hash_scores = np.empty(hash_capacity, dtype=np.float32)
+            occupied = np.empty(candidate_count, dtype=np.int64)
+        count = 0
 
-        if old_norm > 0.0:
-            old_scale = beta * old_norm / new_norm
+        if history_norm > 0.0:
+            old_scale = history_norm / new_norm
             for position in range(state_lengths[source_row]):
-                _insert_temporal_candidate(
-                    hash_nodes,
+                count = _insert_temporal_candidate(
+                    occupied, count, hash_nodes,
                     hash_times,
                     hash_scores,
                     state_nodes[source_row, position],
@@ -125,8 +151,8 @@ def _update_source_rows(
         terminal_score = neighbor_scale * alpha
         for edge_position in range(edge_start, edge_end):
             neighbor_row = neighbor_rows[edge_position]
-            _insert_temporal_candidate(
-                hash_nodes,
+            count = _insert_temporal_candidate(
+                occupied, count, hash_nodes,
                 hash_times,
                 hash_scores,
                 all_nodes[neighbor_row],
@@ -137,8 +163,8 @@ def _update_source_rows(
         for edge_position in range(edge_start, edge_end):
             neighbor_row = neighbor_rows[edge_position]
             for position in range(state_lengths[neighbor_row]):
-                _insert_temporal_candidate(
-                    hash_nodes,
+                count = _insert_temporal_candidate(
+                    occupied, count, hash_nodes,
                     hash_times,
                     hash_scores,
                     state_nodes[neighbor_row, position],
@@ -147,10 +173,13 @@ def _update_source_rows(
                 )
 
         ranked_length = 0
-        for slot in range(hash_capacity):
+        for position in range(count):
+            slot = occupied[position]
             candidate_time = hash_times[slot]
+            # Clear only slots written by this source before reusing the buffer.
+            hash_times[slot] = -1
             candidate_score = hash_scores[slot]
-            if candidate_time < 0 or candidate_score <= min_score:
+            if candidate_score <= min_score:
                 continue
             candidate_node = hash_nodes[slot]
             insert_at = ranked_length
@@ -291,6 +320,7 @@ class TemporalPPRStreamingIndex:
         self._state_scores = np.zeros(shape, dtype=np.float32)
         self._state_lengths = np.zeros(len(self._nodes), dtype=np.int32)
         self._norms = np.zeros(len(self._nodes), dtype=np.float32)
+        self._last_times = np.full(len(self._nodes), -1, dtype=np.int32)
         self._history = _TopLHistory(top_l) if retain_history else None
 
     def _rows_for_nodes(self, nodes):
@@ -305,31 +335,32 @@ class TemporalPPRStreamingIndex:
             raise KeyError("T-PPR node is missing from the static node index")
         return rows
 
-    def _advance_snapshot(self, snapshot_time):
-        adjacency = self.temporal_ppr.snapshot_adjacency(snapshot_time)
-        if not adjacency:
-            return
+    def _topology_rows(self, topology):
+        node_ids, offsets, neighbors = topology
+        if not len(neighbors):
+            return None
+        active = offsets[1:] > offsets[:-1]
+        active_rows = self._rows_for_nodes(np.asarray(node_ids, dtype=np.int64)[active])
+        rows = np.empty(len(node_ids), dtype=np.int64)
+        rows[active] = active_rows
+        # Restore the original node-ID neighbor order before summing float32 scores.
+        graph = csr_matrix((np.ones(len(neighbors), dtype=np.bool_), rows[neighbors], offsets),
+                           shape=(len(node_ids), len(self._nodes)))
+        if np.any(active_rows[1:] < active_rows[:-1]):
+            order = np.argsort(active_rows)
+            active_rows = active_rows[order]
+            graph = graph[np.flatnonzero(active)[order]]
+            active_offsets = graph.indptr.astype(np.int64, copy=False)
+        else:
+            active_offsets = np.r_[offsets[:-1][active], offsets[-1]]
+        graph.sort_indices()
+        return active_rows, active_offsets, graph.indices.astype(np.int64, copy=False)
 
-        active_nodes = np.asarray(sorted(adjacency), dtype=np.int64)
-        active_rows = self._rows_for_nodes(active_nodes)
-        degrees = np.fromiter(
-            (len(adjacency[int(node)]) for node in active_nodes),
-            dtype=np.int64,
-            count=len(active_nodes),
-        )
-        adjacency_offsets = np.empty(len(active_nodes) + 1, dtype=np.int64)
-        adjacency_offsets[0] = 0
-        np.cumsum(degrees, out=adjacency_offsets[1:])
-        neighbor_nodes = np.fromiter(
-            (
-                neighbor
-                for node in active_nodes
-                for neighbor in adjacency[int(node)]
-            ),
-            dtype=np.int64,
-            count=int(degrees.sum()),
-        )
-        neighbor_rows = self._rows_for_nodes(neighbor_nodes)
+    def _advance_snapshot(self, snapshot_time, topology):
+        rows = self._topology_rows(topology)
+        if rows is None:
+            return
+        active_rows, adjacency_offsets, neighbor_rows = rows
         output_shape = (len(active_rows), self.internal_top_k)
         output_nodes = np.zeros(output_shape, dtype=np.int64)
         output_times = np.full(output_shape, -1, dtype=np.int32)
@@ -350,10 +381,12 @@ class TemporalPPRStreamingIndex:
             self._state_scores,
             self._state_lengths,
             self._norms,
+            self._last_times,
             snapshot_time,
             np.float32(self.temporal_ppr.alpha),
             np.float32(self.temporal_ppr.beta),
             np.float32(self.min_score),
+            get_num_threads(),
             output_nodes,
             output_times,
             output_scores,
@@ -365,14 +398,15 @@ class TemporalPPRStreamingIndex:
         self._state_scores[active_rows] = output_scores
         self._state_lengths[active_rows] = output_lengths
         self._norms[active_rows] = output_norms
+        self._last_times[active_rows] = snapshot_time
         if self._history is not None:
             self._history.record(
                 snapshot_time, active_rows, output_nodes, output_times,
                 output_scores, output_lengths,
             )
 
-    def advance_to(self, time):
-        """Advance the index to ``time`` without reading future snapshots."""
+    def advance_to(self, time, *, topology=None):
+        """Advance to ``time``, optionally reusing that snapshot's CSR."""
         if not isinstance(time, int):
             raise TypeError("time must be an integer snapshot index")
         if time < 0:
@@ -387,7 +421,11 @@ class TemporalPPRStreamingIndex:
             )
 
         for snapshot_time in range(self.current_time + 1, time + 1):
-            self._advance_snapshot(snapshot_time)
+            observed = topology if snapshot_time == time else None
+            if observed is None:
+                snapshot = self.temporal_ppr.snapshots[snapshot_time]
+                observed = snapshot_csr(snapshot["edge_list"], ())
+            self._advance_snapshot(snapshot_time, observed)
             self.current_time = snapshot_time
         return self
 
@@ -541,9 +579,9 @@ class TemporalPPRStreamingIndex:
 
 
 class TemporalPPR:
-    """Answer causal top-L T-PPR queries over an ordered snapshot sequence."""
+    """Build incremental Top-L T-PPR indexes for ordered snapshots."""
 
-    def __init__(self, snapshots, alpha=0.3, beta=0.5, streaming_only=False):
+    def __init__(self, snapshots, alpha=0.3, beta=0.5):
         if not isinstance(snapshots, Sequence):
             raise TypeError("snapshots must be an ordered sequence")
         if not snapshots:
@@ -556,183 +594,16 @@ class TemporalPPR:
         self.snapshots = snapshots
         self.alpha = float(alpha)
         self.beta = float(beta)
-        self.streaming_only = bool(streaming_only)
-        if self.streaming_only:
-            # Disk stores supply a compact static ID index, preserving state
-            # cache row numbering without loading any historical interactions.
-            node_ids = getattr(snapshots, "node_ids", None)
-            if node_ids is None:
-                nodes = set()
-                for snapshot in snapshots:
-                    for edge in snapshot["edge_list"]:
-                        if edge[0] != edge[1]:
-                            nodes.update(edge[:2])
-                node_ids = sorted(nodes)
-            self.node_ids = np.asarray(node_ids, dtype=np.int64)
-            return
-        history = defaultdict(list)
-        snapshot_adjacency = []
-
-        for time, snapshot in enumerate(snapshots):
-            if not isinstance(snapshot, Mapping):
-                raise TypeError(f"snapshot {time} must be a mapping")
-            edge_list = snapshot.get("edge_list")
-            if not isinstance(edge_list, Sequence):
-                raise ValueError(
-                    f"snapshot {time} must contain an edge_list sequence"
-                )
-
-            seen_edges = set()
-            adjacency = defaultdict(set)
-            for edge in edge_list:
-                if len(edge) < 2:
-                    raise ValueError(
-                        "each edge must contain at least two endpoints"
-                    )
-                u, v = edge[0], edge[1]
-                if u == v:
-                    continue
-                edge_key = (min(u, v), max(u, v))
-                if edge_key in seen_edges:
-                    continue
-                seen_edges.add(edge_key)
-                history[u].append((time, v))
-                history[v].append((time, u))
-                adjacency[u].add(v)
-                adjacency[v].add(u)
-            snapshot_adjacency.append(
-                {
-                    node: tuple(sorted(neighbors))
-                    for node, neighbors in adjacency.items()
-                }
-            )
-
-        self._history = dict(history)
-        self.node_ids = np.asarray(sorted(self._history), dtype=np.int64)
-        self._snapshot_adjacency = snapshot_adjacency
-        self._history_times = {
-            node: [time for time, _ in interactions]
-            for node, interactions in self._history.items()
-        }
-
-    def snapshot_adjacency(self, time):
-        if not self.streaming_only:
-            return self._snapshot_adjacency[time]
-        adjacency = defaultdict(set)
-        for edge in self.snapshots[time]["edge_list"]:
-            u, v = edge[:2]
-            if u != v:
-                adjacency[u].add(v)
-                adjacency[v].add(u)
-        return {node: tuple(sorted(neighbors))
-                for node, neighbors in adjacency.items()}
-
-    def _transitions(self, node, cutoff):
-        """Return older temporal neighbors and beta-decayed probabilities."""
-        if self.streaming_only:
-            raise ValueError("Exact historical walks require non-streaming TemporalPPR")
-        interactions = self._history.get(node, ())
-        if not interactions:
-            return ()
-
-        end = bisect_left(self._history_times[node], cutoff)
-        if end == 0:
-            return ()
-
-        # Equal-time interactions receive equal probability. Moving to the
-        # next older time group advances the recency rank by the group size.
-        weighted = []
-        group_weight = np.float32(1.0)
-        position = end
-        while position > 0:
-            group_end = position
-            group_time = interactions[position - 1][0]
-            while position > 0 and interactions[position - 1][0] == group_time:
-                position -= 1
-            for time, neighbor in interactions[position:group_end]:
-                weighted.append((neighbor, time, group_weight))
-            # Edges in one snapshot form one recency group. Advancing to the
-            # next older group applies beta once, regardless of group size.
-            group_weight *= np.float32(self.beta)
-
-        denominator = np.sum([weight for _, _, weight in weighted], dtype=np.float32)
-        return tuple(
-            (neighbor, time, weight / denominator)
-            for neighbor, time, weight in weighted
-        )
-
-    def top_neighbors(self, u, t, top_l=20, min_probability=0.0):
-        """Return temporal nodes with the largest T-PPR termination scores.
-
-        ``G_0`` through ``G_t`` are observable. Internally, the source is
-        treated as ``(u, t+)`` so its first transition may use interactions in
-        ``G_t``; every subsequent transition moves to a strictly smaller
-        snapshot index. Returned weights normalize only the selected Top-L
-        scores, as required by the attention aggregation step.
-        """
-        if not isinstance(t, int):
-            raise TypeError("t must be an integer snapshot index")
-        if t < 0 or t >= len(self.snapshots):
-            raise IndexError(f"t must be in [0, {len(self.snapshots) - 1}]")
-        if not isinstance(top_l, int):
-            raise TypeError("top_l must be an integer")
-        if top_l <= 0:
-            raise ValueError("top_l must be positive")
-        if min_probability < 0.0:
-            raise ValueError("min_probability must be non-negative")
-
-        # Index t + 1 is a source-only cutoff, not a returned temporal node.
-        pending = [defaultdict(np.float32) for _ in range(t + 2)]
-        pending[t + 1][u] = np.float32(1.0)
-        scores = defaultdict(np.float32)
-
-        for cutoff in range(t + 1, -1, -1):
-            for node, reaching_probability in pending[cutoff].items():
-                is_source = cutoff == t + 1 and node == u
-                if not is_source:
-                    scores[(node, cutoff)] += np.float32(self.alpha) * reaching_probability
-
-                continuation = (np.float32(1.0) - np.float32(self.alpha)) * reaching_probability
-                if continuation <= min_probability:
-                    continue
-                for neighbor, time, transition in self._transitions(node, cutoff):
-                    propagated = continuation * transition
-                    if propagated > min_probability:
-                        pending[time][neighbor] += propagated
-
-        ranked = sorted(
-            scores.items(),
-            key=lambda item: (
-                -item[1],
-                -item[0][1],
-                item[0][0],
-            ),
-        )[:top_l]
-        selected_total = np.sum([score for _, score in ranked], dtype=np.float32)
-        if selected_total == 0.0:
-            return []
-
-        return [
-            TemporalInfluence(
-                node=node,
-                time=time,
-                score=score,
-                weight=score / selected_total,
-            )
-            for (node, time), score in ranked
-        ]
-
-    @staticmethod
-    def _rank_scores(scores, limit, min_score=0.0):
-        """Return deterministic highest-scoring temporal nodes."""
-        return sorted(
-            (
-                (key, score)
-                for key, score in scores.items()
-                if score > min_score
-            ),
-            key=lambda item: (-item[1], -item[0][1], item[0][0]),
-        )[:limit]
+        # Disk stores provide stable row IDs without reading snapshot payloads.
+        node_ids = getattr(snapshots, "node_ids", None)
+        if node_ids is None:
+            nodes = set()
+            for snapshot in snapshots:
+                for edge in snapshot["edge_list"]:
+                    if edge[0] != edge[1]:
+                        nodes.update(edge[:2])
+            node_ids = sorted(nodes)
+        self.node_ids = np.asarray(node_ids, dtype=np.int64)
 
     def incremental_top_neighbors(
         self,
@@ -743,9 +614,8 @@ class TemporalPPR:
     ):
         """Yield top-L answers while scanning snapshots exactly once.
 
-        The maintained state adapts Zebra's streaming T-PPR recurrence to
-        snapshots: all edges in the same snapshot form one recency group,
-        apply beta once to older groups, and read the state from before that
+        Old mass decays once per elapsed snapshot, including inactive steps.
+        Edges in the current snapshot use the neighbor state from before that
         snapshot. Each node retains at most ``internal_top_k`` temporal states;
         returned answers are normalized over their first ``top_l`` entries.
 
@@ -804,95 +674,3 @@ class TemporalPPR:
             min_score=min_score,
             retain_history=retain_history,
         )
-
-    def structure_feature(self, node, time, order, cmax):
-        """Read precomputed distributions; retain legacy/custom-input support."""
-        if (
-            isinstance(time, int) and 0 <= time < len(self.snapshots)
-            and isinstance(order, int) and 1 <= order <= MAX_STRUCTURE_ORDER
-            and isinstance(cmax, int) and cmax >= 0
-        ):
-            cached = cached_structure_representation(
-                self.snapshots[time], node, order, cmax
-            )
-            if cached is not None:
-                return cached
-        return structure_representation(
-            self.snapshots,
-            node,
-            time,
-            order=order,
-            cmax=cmax,
-            adjacency=self.snapshot_adjacency(time),
-        )
-
-    def structural_embedding(
-        self,
-        u,
-        t,
-        top_l,
-        order,
-        cmax,
-        transform=None,
-        min_probability=0.0,
-    ):
-        """Aggregate selected nodes' S_tau(v) into h_(u,t).
-
-        ``transform`` receives ``(structure_vector, time_delta)``. Omitting it
-        uses the identity transform; a later trainable model can provide a
-        fully connected transformation with time encoding.
-
-        Returns:
-            ``(embedding, influences)``. The embedding is an empty float32
-            vector when the source has no historical interactions.
-        """
-        influences = self.top_neighbors(
-            u,
-            t,
-            top_l=top_l,
-            min_probability=min_probability,
-        )
-
-        def feature(node, time):
-            return self.structure_feature(node, time, order, cmax)
-
-        embedding = aggregate_temporal_features(
-            influences,
-            query_time=t,
-            feature=feature,
-            transform=transform,
-        )
-        return embedding, influences
-
-
-def aggregate_temporal_features(
-    influences,
-    query_time,
-    feature: Callable,
-    transform: Optional[Callable] = None,
-):
-    """Apply normalized T-PPR weights to transformed temporal features."""
-    if not influences:
-        return np.empty(0, dtype=np.float32)
-
-    result = None
-    expected_shape = None
-    for influence in influences:
-        vector = np.asarray(
-            feature(influence.node, influence.time),
-            dtype=np.float32,
-        )
-        if transform is not None:
-            vector = np.asarray(
-                transform(vector, query_time - influence.time),
-                dtype=np.float32,
-            )
-        if vector.ndim != 1:
-            raise ValueError("transformed temporal features must be vectors")
-        if expected_shape is None:
-            expected_shape = vector.shape
-            result = np.zeros(expected_shape, dtype=np.float32)
-        elif vector.shape != expected_shape:
-            raise ValueError("transformed temporal features must have equal widths")
-        result += influence.weight * vector
-    return result

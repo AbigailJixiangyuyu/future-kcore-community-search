@@ -3,18 +3,27 @@
 import math
 import time
 
-from datasets.dataset_builder import _build_snapshot
+from datasets.dataset_builder import TARGET_KS
+from datasets.snapshot_topology import core_numbers, k_core_components, snapshot_csr
 from methods.h_index_representation import DEFAULT_STRUCTURE_ORDER, add_structure_distributions
 
 
-SNAPSHOT_UPDATE_SCOPE = "raw_observed_graph_to_shared_features_indexes_and_inference_state"
+SNAPSHOT_UPDATE_SCOPE = "observed_topology_through_k_core_to_query_ready_state"
 
 
-def initialize_history(predictor, start_t, *, device):
+def initialize_history(predictor, start_t, *, method, device):
     from community.evaluation import synchronize
 
     synchronize(device)
     started = time.perf_counter()
+    topology = snapshot_csr((), ())
+    core_numbers(topology[1], topology[2])
+    if method == "Ours":
+        from datasets.coreness_prediction_builder import warmup_structure_row_index
+
+        # Charge one-time kernel compilation to initialization, not the first update.
+        add_structure_distributions({"edge_list": (), "core_dict": {}}, cmax=0, topology=topology)
+        warmup_structure_row_index()
     if start_t > 0:
         initialize = getattr(predictor, "initialize_time", predictor.prepare_time)
         initialize(start_t - 1)
@@ -26,29 +35,43 @@ def update_snapshot(predictor, t, *, method, device):
     from community.evaluation import synchronize
 
     snapshots = predictor.snapshots
-    # Read input outside the timer; never reuse cached derived feature values.
-    observed = snapshots[t]
-    edges = observed["edge_list"]
-    nodes = observed["core_dict"].keys()
     ours = method == "Ours"
-    order = getattr(predictor, "order", DEFAULT_STRUCTURE_ORDER) if ours else 1
+    read_topology = getattr(snapshots, "observed_topology", None)
+    if read_topology is not None:
+        nodes, edges = read_topology(t)
+    else:
+        observed = snapshots[t]
+        nodes, edges = observed["core_dict"].keys(), observed["edge_list"]
+    # The common graph is ready before timing; all graph-derived values are not.
+    topology = snapshot_csr(edges, sorted(nodes))
+    node_ids, offsets, neighbors = topology
     synchronize(device)
     started = time.perf_counter()
-    snapshot = _build_snapshot(
-        [(int(u), int(v)) for u, v, *_ in edges], nodes=nodes,
-        include_components=not ours, include_h_index=ours, h_index_order=order - 1,
-    )
+    cores = core_numbers(offsets, neighbors)
+    cores_ready = time.perf_counter()
+    snapshot = {"edge_list": edges}
     if ours:
-        add_structure_distributions(snapshot, predictor.hmax, order=order)
+        snapshot["core_dict"] = dict(zip(node_ids, cores.tolist()))
+        order = getattr(predictor, "order", DEFAULT_STRUCTURE_ORDER)
+        add_structure_distributions(snapshot, predictor.hmax, order=order, topology=topology)
+    else:
+        snapshot["k_core_comps"] = k_core_components(node_ids, offsets, neighbors, cores, TARGET_KS)
     install = getattr(snapshots, "install_observed_snapshot", None)
     if install is not None:
         install(t, snapshot)
     else:
-        snapshots[t] = snapshot
-    predictor.prepare_time(t)
+        snapshots[t] = {**snapshots[t], **snapshot}
+    features_ready = time.perf_counter()
+    if ours:
+        predictor.prepare_time(t, topology=topology)
+    else:
+        predictor.prepare_time(t)
     synchronize(device)
-    elapsed = time.perf_counter() - started
-    return {"t": t, "snapshot_update_s": elapsed}
+    finished = time.perf_counter()
+    return {"t": t, "snapshot_update_s": finished - started,
+            "observed_core_s": cores_ready - started,
+            "snapshot_feature_preparation_s": features_ready - cores_ready,
+            "method_state_update_s": finished - features_ready}
 
 
 def aggregate_snapshot_updates(records, planned):

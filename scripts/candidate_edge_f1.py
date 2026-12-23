@@ -184,7 +184,7 @@ def run(job, output, *, device, timeout_seconds, write_json):
                                         batch_size=job["inference_batch_size"])
             summary["phase"] = "initializing_history"
             persist()
-            initialize_history(predictor, job["start_t"], device=device)
+            initialize_history(predictor, job["start_t"], method=job["method"], device=device)
 
             by_time = defaultdict(list)
             for sample in queries:

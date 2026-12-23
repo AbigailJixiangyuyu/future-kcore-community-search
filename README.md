@@ -27,7 +27,7 @@ evaluation uses the complete node-and-edge pipeline.
 Use Python 3 with PyTorch, NumPy, Networkit, and Numba:
 
 ```bash
-python -m pip install torch numpy networkit numba
+python -m pip install torch numpy scipy networkit numba
 ```
 
 Baseline models have additional dependencies; see `third_party/README.md`.
@@ -181,34 +181,41 @@ python scripts/evaluate_communities.py Email EAGLE --describe
 
 # Small verification run
 python scripts/evaluate_communities.py Email GMixer --max-samples 2
+
+# Use only validation targets (Email: 105..128) to select Ours configurations
+python scripts/evaluate_communities.py Email Ours --split validation
 ```
 
 Without overrides, all methods read the persisted shared community samples,
 select `t >= floor(0.85*N)`, and discard empty ground truth **before** querying.
 Queries run in the same `t, k, q` order. Nothing regenerates or overwrites the
-sample pickle. `--max-samples` and `--start-t` select subsets and must match
+test sample pickle. Validation uses a separate cached cohort for its own window.
+`--max-samples` and `--start-t` select subsets within the chosen split and must match
 across methods; compare the output `query_set_sha256` before comparing scores.
 `planned_query_set_sha256` identifies the requested cohort, whereas
 `query_set_sha256` identifies only the queries actually completed.
 
 Each run creates a new directory under
 `outputs/community_evaluations/<dataset>/<method>/`, or use `--output-dir`.
-Each run writes only `summary.json`, containing overall and per-K mean
+Each run writes `summary.json`, containing overall and per-K mean
 node F1, node Jaccard, edge F1, edge Jaccard, and query time in seconds. It also
 records `offline_training_s` from the selected checkpoint's training record,
 and `mean_snapshot_update_s` averaged over completed snapshot updates.
-Individual query records and predicted communities are not saved. Missing
-models and K values without valid
+The plan is in `planned_queries.json` and completed records are appended to
+`queries.jsonl` and `snapshot_updates.jsonl`. Predicted node and edge sets are
+not saved. GPU memory is sampled from the evaluation process every 30 seconds,
+with separate observed peaks for initialization and online evaluation. Missing
+samples are reported as null, not zero. Missing models and K values without valid
 samples are explicitly marked and are not scored as zero. A failed evaluation
 retains a partial summary and is marked `failed`, not a complete benchmark.
 
-Each dataset/method evaluation has a **6-hour wall-time limit**, including
-initialization and snapshot maintenance (`--timeout-seconds`, default `21600`).
+Each dataset/method evaluation has an **8-hour wall-time limit**, including
+initialization and snapshot maintenance (`--timeout-seconds`, default `28800`).
 At the limit, incomplete operations and remaining samples are excluded. The
 summary is marked `timed_out` with `truncated: true`; query means use completed
 queries and maintenance means use completed updates. K values without completed
-queries remain `no_samples`. The summary is updated after every complete
-snapshot update and query without saving individual records.
+queries remain `no_samples`. If the worker is stopped before writing the final
+summary, the batch runner rebuilds it from completed records.
 Time-limited results can cover different query prefixes across methods.
 
 After maintaining snapshot `t`, the query timer starts with `(q,k,t)` and ends
@@ -220,16 +227,22 @@ scores below the cutoff. Advancing to another snapshot clears the scores.
 Community recovery still runs independently for each query. Calibration and
 full-graph scoring do not share this cache.
 Snapshot maintenance is timed separately, once per consecutive snapshot from
-`start_t` through `N-2`, including snapshots without queries. Ours recomputes
-coreness and three h-index rounds and updates its history graph, T-PPR, TCS,
-and shared features. Baselines update their frozen model state and community
-indexes, including any required coreness/components. Cached derived features
-do not substitute for these computations. Both timers synchronize CUDA at
-their boundaries and exclude snapshot file reads, metrics, and output writes.
-Model loading and history replay through `start_t-1` are recorded separately
-as `load_s` and `history_initialization_s`. With `--max-samples`, maintenance
-ends at the last selected query's snapshot. Query means weight each completed
+`start_t` to the end of the selected split, including snapshots without queries.
+Its input is the
+shared snapshot topology in memory. Coreness is computed inside the timer for
+all methods. Ours uses the same CSR adjacency to compute h-index levels and
+neighborhood distributions, and updates its history graph, T-PPR, TCS, and
+shared features. Baselines compute the observed k-core components needed for
+historical candidates, and update those indexes and their frozen model state.
+Both timers synchronize CUDA at their boundaries and exclude common topology
+preparation, metrics, and output writes. Do not mix these timings with previous
+protocols that reused precomputed coreness or components.
+Model loading is recorded as `load_s`; kernel warmup and history replay through
+`start_t-1` are recorded as `history_initialization_s`. With `--max-samples`,
+maintenance ends at the last selected query's snapshot. Query means weight each completed
 query equally; maintenance means weight each completed snapshot equally.
+Use `--snapshot-updates-only` to skip queries and save each completed update to
+`snapshot_updates.json`; in that mode `--max-samples` limits snapshots instead.
 
 Training time uses the selected checkpoint's task timestamps.
 Missing timestamps produce `null` with an explanation.

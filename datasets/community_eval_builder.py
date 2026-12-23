@@ -28,6 +28,7 @@ import os
 import pickle
 from fractions import Fraction
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 
@@ -87,13 +88,26 @@ def _fraction_cache_suffix(sample_fraction):
 
 
 def _sample_cache_key(dataset_name, split_ti, valid_ks, max_per_kt,
-                      empty_per_kt, seed, sample_fraction=1.0):
+                      empty_per_kt, seed, sample_fraction=1.0, end_t=None):
     ks_str = "_".join(str(k) for k in sorted(valid_ks))
     fraction_suffix = _fraction_cache_suffix(sample_fraction)
+    window_suffix = "" if end_t is None else f"_end{end_t}"
     return (
         f"community_samples_v1_{dataset_name}_split{split_ti}_k{ks_str}_"
-        f"n{max_per_kt}_e{empty_per_kt}_s{seed}{fraction_suffix}.pkl"
+        f"n{max_per_kt}_e{empty_per_kt}_s{seed}{fraction_suffix}{window_suffix}.pkl"
     )
+
+
+def _save_samples(path, samples):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            pickle.dump(samples, stream, protocol=pickle.HIGHEST_PROTOCOL)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def stratified_downsample(samples, sample_fraction, seed=DEFAULT_SEED):
@@ -142,43 +156,42 @@ def sample_qk_coreness_weighted(snaps, split_ti, valid_ks,
                                 seed=DEFAULT_SEED,
                                 dataset_name=None,
                                 cache_dir=None,
-                                sample_fraction=None):
-    if not 0 <= split_ti < len(snaps) - 1:
+                                sample_fraction=None, end_t=None, verbose=True):
+    last_t = len(snaps) - 2 if end_t is None else end_t
+    if not 0 <= split_ti <= last_t < len(snaps) - 1:
         raise ValueError("Community evaluation requires a current and next snapshot")
     sample_fraction = _resolve_sample_fraction(dataset_name, sample_fraction)
     cache_path = None
     if dataset_name is not None and cache_dir is not None:
         cache_key = _sample_cache_key(dataset_name, split_ti, valid_ks,
                                       max_per_kt, empty_per_kt, seed,
-                                      sample_fraction)
+                                      sample_fraction, end_t)
         cache_dir = Path(cache_dir)
         cache_path = cache_dir / cache_key
         if cache_path.exists():
-            print(f"[community_eval] Loading cached samples from {cache_path.name}")
+            if verbose:
+                print(f"[community_eval] Loading cached samples from {cache_path.name}")
             with open(cache_path, "rb") as f:
                 return pickle.load(f)
 
         full_cache_path = cache_dir / _sample_cache_key(
-            dataset_name, split_ti, valid_ks, max_per_kt, empty_per_kt, seed
+            dataset_name, split_ti, valid_ks, max_per_kt, empty_per_kt, seed, end_t=end_t
         )
         if sample_fraction < 1.0 and full_cache_path.exists():
-            print(
-                "[community_eval] Downsampling cached samples from "
-                f"{full_cache_path.name}"
-            )
+            if verbose:
+                print(f"[community_eval] Downsampling cached samples from {full_cache_path.name}")
             with open(full_cache_path, "rb") as f:
                 samples = pickle.load(f)
             samples = stratified_downsample(samples, sample_fraction, seed)
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            with open(cache_path, "wb") as f:
-                pickle.dump(samples, f, protocol=pickle.HIGHEST_PROTOCOL)
-            print(f"[community_eval] Cached samples to {cache_path.name}")
+            _save_samples(cache_path, samples)
+            if verbose:
+                print(f"[community_eval] Cached samples to {cache_path.name}")
             return samples
 
     rng = np.random.RandomState(seed)
     samples = []
 
-    for t in range(split_ti, len(snaps) - 1):
+    for t in range(split_ti, last_t + 1):
         current_cd = snaps[t]["core_dict"]
         next_cd = snaps[t + 1]["core_dict"]
 
@@ -221,10 +234,9 @@ def sample_qk_coreness_weighted(snaps, split_ti, valid_ks,
     samples = stratified_downsample(samples, sample_fraction, seed)
 
     if cache_path is not None:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        with open(cache_path, "wb") as f:
-            pickle.dump(samples, f, protocol=pickle.HIGHEST_PROTOCOL)
-        print(f"[community_eval] Cached samples to {cache_path.name}")
+        _save_samples(cache_path, samples)
+        if verbose:
+            print(f"[community_eval] Cached samples to {cache_path.name}")
 
     return samples
 

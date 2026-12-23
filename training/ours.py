@@ -25,6 +25,8 @@ def build_parser():
                         default=DEFAULT_STRUCTURE_ORDER)
     parser.add_argument("--fresh-features", action="store_true",
                         help="recompute structural distributions and split features in memory")
+    parser.add_argument("--validation-only", action="store_true",
+                        help="do not prepare or score the test split during training")
     parser.add_argument("--t-ppr-alpha", type=float, default=0.3)
     parser.add_argument("--t-ppr-beta", type=float, default=0.5)
     parser.add_argument("--min-probability", type=float, default=1e-8)

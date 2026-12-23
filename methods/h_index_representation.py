@@ -3,6 +3,9 @@
 from collections.abc import Iterable, Mapping, Sequence
 
 import numpy as np
+from numba import njit
+
+from datasets.snapshot_topology import snapshot_csr
 
 
 MAX_H_INDEX_ORDER = 3
@@ -12,18 +15,13 @@ STRUCTURE_DISTRIBUTION_VERSION = 1
 STRUCTURE_DISTRIBUTION_KEY = "structure_distributions"
 
 
-def _h_index_values(snapshot, max_order):
-    """Use intermediates if available; otherwise rebuild them transiently."""
-    if max_order == 0:
-        return {}
+def _cached_h_index_levels(snapshot, max_order):
     levels = snapshot.get("h_index_dicts")
     if isinstance(levels, Mapping) and all(
         isinstance(levels.get(order), Mapping) for order in range(1, max_order + 1)
     ):
         return levels
-    return compute_h_index_levels(
-        snapshot["edge_list"], snapshot["core_dict"], max_order=max_order
-    )
+    return None
 
 
 def has_structure_distributions(snapshot, cmax):
@@ -60,7 +58,7 @@ def validated_structure_distributions(snapshot, cmax, *, order=DEFAULT_STRUCTURE
     return cached, nodes
 
 
-def add_structure_distributions(snapshot, cmax, *, order=DEFAULT_STRUCTURE_ORDER):
+def add_structure_distributions(snapshot, cmax, *, order=DEFAULT_STRUCTURE_ORDER, topology=None):
     """Precompute every node's requested distributions once, before inference.
 
     Compute and store the model-input float32 representation.
@@ -70,24 +68,20 @@ def add_structure_distributions(snapshot, cmax, *, order=DEFAULT_STRUCTURE_ORDER
     if cmax < 0:
         raise ValueError("cmax must be non-negative")
     _validate_structure_order(order)
-    nodes = sorted(snapshot["core_dict"])
-    adjacency = {node: set() for node in nodes}
-    for edge in snapshot["edge_list"]:
-        u, v = edge[:2]
-        if u != v:
-            adjacency.setdefault(u, set()).add(v)
-            adjacency.setdefault(v, set()).add(u)
-    # Rebuild missing intermediates once for the entire table, not once per node.
-    working = {
-        "edge_list": snapshot["edge_list"],
-        "core_dict": snapshot["core_dict"],
-        "h_index_dicts": _h_index_values(snapshot, order - 1),
-    }
-    values = np.empty((len(nodes), order * (cmax + 1)), dtype=np.float32)
-    for row, node in enumerate(nodes):
-        values[row] = structure_representation(
-            [working], node, 0, order, cmax, adjacency=adjacency
-        )
+    cores = snapshot["core_dict"]
+    nodes = sorted(cores)
+    node_ids, offsets, neighbors = (snapshot_csr(snapshot["edge_list"], nodes)
+                                   if topology is None else topology)
+    cached = _cached_h_index_levels(snapshot, order - 1) if order > 1 else None
+    if cached is None:
+        levels = _compute_csr_h_index(offsets, neighbors, order - 1)
+    else:
+        levels = np.empty((order - 1, len(node_ids)), dtype=np.int64)
+        for level in range(order - 1):
+            levels[level] = _feature_buckets(cached[level + 1], node_ids, cmax)
+    values = _csr_structure_distributions(
+        offsets, neighbors, levels, _feature_buckets(cores, node_ids, cmax), len(nodes), cmax
+    )
     snapshot[STRUCTURE_DISTRIBUTION_KEY] = {
         "version": STRUCTURE_DISTRIBUTION_VERSION,
         "order": order,
@@ -130,20 +124,65 @@ def cached_structure_representation(snapshot, node, order, cmax):
     return cached["values"][row].copy()
 
 
-def _h_index(values):
-    """Return the h-index of a finite iterable of non-negative integers."""
-    values = list(values)
-    limit = len(values)
-    counts = [0] * (limit + 1)
-    for value in values:
-        counts[min(int(value), limit)] += 1
+def _feature_buckets(values, node_ids, cmax):
+    return np.fromiter(
+        (max(-1, min(int(values.get(node, 0)), cmax)) for node in node_ids),
+        dtype=np.int64, count=len(node_ids),
+    )
 
-    at_least = 0
-    for candidate in range(limit, -1, -1):
-        at_least += counts[candidate]
-        if at_least >= candidate:
-            return candidate
-    return 0
+
+@njit(cache=True, nogil=True)
+def _compute_csr_h_index(offsets, neighbors, max_order):
+    size = len(offsets) - 1
+    if max_order == 0:
+        return np.empty((0, size), dtype=np.int64)
+    levels = np.empty((max_order + 1, size), dtype=np.int64)
+    max_degree = 0
+    for row in range(size):
+        degree = offsets[row + 1] - offsets[row]
+        levels[0, row] = degree
+        max_degree = max(max_degree, degree)
+
+    counts = np.empty(max_degree + 1, dtype=np.int64)
+    for order in range(1, max_order + 1):
+        for row in range(size):
+            start, end = offsets[row], offsets[row + 1]
+            degree = end - start
+            counts[:degree + 1] = 0
+            for index in range(start, end):
+                counts[min(levels[order - 1, neighbors[index]], degree)] += 1
+            at_least = 0
+            for candidate in range(degree, -1, -1):
+                at_least += counts[candidate]
+                if at_least >= candidate:
+                    levels[order, row] = candidate
+                    break
+    return levels[1:]
+
+
+@njit(cache=True, nogil=True)
+def _csr_structure_distributions(offsets, neighbors, levels, cores, row_count, cmax):
+    width = cmax + 1
+    core_order = len(levels)
+    values = np.zeros((row_count, (core_order + 1) * width), dtype=np.float32)
+    for row in range(row_count):
+        start, end = offsets[row], offsets[row + 1]
+        neighborhood_size = np.float32(end - start + 1)
+        for order in range(core_order + 1):
+            features = cores if order == core_order else levels[order]
+            block = order * width
+            value = features[row]
+            if value < 0:
+                raise ValueError("structural feature values must be non-negative")
+            values[row, block + min(value, cmax)] = 1
+            for index in range(start, end):
+                value = features[neighbors[index]]
+                if value < 0:
+                    raise ValueError("structural feature values must be non-negative")
+                values[row, block + min(value, cmax)] += 1
+            for column in range(block, block + width):
+                values[row, column] /= neighborhood_size
+    return values
 
 
 def compute_h_index_levels(edge_list, nodes, max_order=MAX_H_INDEX_ORDER):
@@ -158,30 +197,9 @@ def compute_h_index_levels(edge_list, nodes, max_order=MAX_H_INDEX_ORDER):
         raise ValueError("max_order must be non-negative")
     if not isinstance(nodes, Iterable):
         raise TypeError("nodes must be iterable")
-
-    node_set = set(nodes)
-    adjacency = {node: set() for node in node_set}
-    for edge in edge_list:
-        if len(edge) < 2:
-            raise ValueError("each edge must contain at least two endpoints")
-        u, v = edge[0], edge[1]
-        node_set.update((u, v))
-        adjacency.setdefault(u, set())
-        adjacency.setdefault(v, set())
-        if u != v:
-            adjacency[u].add(v)
-            adjacency[v].add(u)
-
-    previous = {node: len(adjacency[node]) for node in node_set}
-    levels = {}
-    for order in range(1, max_order + 1):
-        current = {
-            node: _h_index(previous[neighbor] for neighbor in adjacency[node])
-            for node in node_set
-        }
-        levels[order] = current
-        previous = current
-    return levels
+    node_ids, offsets, neighbors = snapshot_csr(edge_list, nodes)
+    levels = _compute_csr_h_index(offsets, neighbors, max_order)
+    return {order: dict(zip(node_ids, row.tolist())) for order, row in enumerate(levels, 1)}
 
 
 def _validate_structure_order(order):
@@ -224,14 +242,10 @@ def structure_representation(snapshots, u, t, order, cmax, adjacency=None):
 
     value_maps = []
     if order > 1:
-        h_index_dicts = _h_index_values(snapshot, order - 1)
-        for h_order in range(1, order):
-            values = h_index_dicts.get(h_order)
-            if not isinstance(values, Mapping):
-                raise ValueError(
-                    f"snapshot {t} has no preprocessed order-{h_order} h-index"
-                )
-            value_maps.append(values)
+        h_index_dicts = _cached_h_index_levels(snapshot, order - 1)
+        if h_index_dicts is None:
+            h_index_dicts = compute_h_index_levels(edge_list, core_dict, max_order=order - 1)
+        value_maps.extend(h_index_dicts[h_order] for h_order in range(1, order))
     value_maps.append(core_dict)
 
     closed_neighborhood = {u}

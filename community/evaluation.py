@@ -9,7 +9,9 @@ import torch
 
 from community.result import CommunityResult
 from community.metrics import edge_set_metrics, induced_truth_edges
-from datasets.baseline_eval import evaluation_start_t, load_test_samples, non_empty_samples
+from datasets.baseline_eval import (
+    evaluation_window, load_test_samples, load_validation_samples, non_empty_samples,
+)
 from datasets.community_eval_builder import set_metrics
 from datasets.dataset_builder import load_time_slice_manifest
 from methods.baseline_names import AUTHOR_MODELS
@@ -23,17 +25,16 @@ BATCH_SIZES = {
 TIMING_SCOPE = "q_k_t_to_materialized_nodes_and_edges_after_snapshot_update"
 
 
-def select_samples(slices_dir, *, start_t=None, max_samples=None):
+def select_samples(slices_dir, *, split="test", start_t=None, max_samples=None):
     manifest = load_time_slice_manifest(slices_dir)
     count = len(manifest["slices"])
-    start_t = evaluation_start_t(count) if start_t is None else start_t
-    if not 0 <= start_t < count - 1:
-        raise ValueError("start_t must have a next snapshot")
+    start_t, end_t = evaluation_window(count, split, start_t)
     if max_samples is not None and max_samples <= 0:
         raise ValueError("max_samples must be positive")
-    samples = load_test_samples(slices_dir, count)
+    samples = (load_validation_samples(slices_dir, manifest) if split == "validation"
+               else load_test_samples(slices_dir, count))
     samples = sorted(
-        non_empty_samples(s for s in samples if s["t"] >= start_t),
+        non_empty_samples(s for s in samples if start_t <= s["t"] <= end_t),
         key=lambda s: (int(s["t"]), int(s["k"]), int(s["query"])),
     )
     if max_samples is not None:
@@ -61,12 +62,10 @@ class OursQueries:
 
     def initialize_time(self, t):
         self.predictor.advance_state(t, auto_save=False)
-        for step in range(max(0, t - self.predictor.model.core_lookback + 1), t + 1):
-            self.snapshots[step]["core_dict"]
 
-    def prepare_time(self, t):
+    def prepare_time(self, t, *, topology=None):
         if t != self.time:
-            self.context = self.predictor.prepare_time(t)
+            self.context = self.predictor.prepare_time(t, topology=topology)
             self.time = t
 
     def query_community(self, q, k, t):
