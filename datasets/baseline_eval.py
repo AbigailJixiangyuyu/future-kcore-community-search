@@ -4,9 +4,9 @@ from pathlib import Path
 import hashlib
 import json
 
-from datasets.baseline_split import test_start_t
-from datasets.community_eval_builder import load_community_eval_dataset
-from datasets.dataset_builder import load_time_slice_manifest
+from datasets.baseline_split import test_start_t, training_boundaries
+from datasets.community_eval_builder import load_community_eval_dataset, sample_qk_coreness_weighted
+from datasets.dataset_builder import DATASET_VALID_KS, TARGET_KS, build_snapshots, load_time_slice_manifest
 
 
 def evaluation_start_t(snapshot_count):
@@ -15,6 +15,31 @@ def evaluation_start_t(snapshot_count):
     if not test_start_t(snapshot_count) <= start < snapshot_count - 1:
         raise ValueError("final 15% contains no next-snapshot queries")
     return start
+
+
+def evaluation_window(snapshot_count, split, start_t=None):
+    if split == "validation":
+        train_end, val_end = training_boundaries(snapshot_count)
+        first, last = train_end, val_end - 1
+    elif split == "test":
+        first, last = evaluation_start_t(snapshot_count), snapshot_count - 2
+    else:
+        raise ValueError("unknown evaluation split: " + split)
+    start = first if start_t is None else start_t
+    if not first <= start <= last:
+        raise ValueError(f"start_t must be in the {split} input window {first}..{last}")
+    return start, last
+
+
+def load_validation_samples(slices_dir, manifest):
+    start, end = evaluation_window(len(manifest["slices"]), "validation")
+    dataset = manifest["dataset"]
+    snapshots = build_snapshots(slices_dir)[0]
+    return sample_qk_coreness_weighted(
+        snapshots, start, DATASET_VALID_KS.get(dataset, TARGET_KS),
+        dataset_name=dataset, cache_dir=Path(slices_dir) / "sample_cache", end_t=end,
+        verbose=False,
+    )
 
 
 def query_set_sha256(samples):

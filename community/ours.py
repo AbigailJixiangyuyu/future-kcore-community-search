@@ -14,12 +14,14 @@ import torch
 
 from datasets.baseline_split import test_start_t
 from datasets.coreness_prediction_builder import (
+    CoreHistoryRing,
     CurrentSnapshotStructureFeatureTable,
     prepare_inference_feature_table,
 )
 from datasets.dataset_builder import load_time_slice_manifest
 from datasets.indexed_slices import logical_slice_identity
 from datasets.snapshot_store import open_snapshot_store, SnapshotStore
+from datasets.snapshot_topology import snapshot_csr
 from methods.ours import (
     LayeredCommunityResult,
     layered_threshold_bfs,
@@ -36,7 +38,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SLICES = ROOT / "data/mooc/time_slices/step_43200_window_86400"
 DEFAULT_BATCH_SIZE = 512
 EVALUATION_KS = (3, 4, 5, 6, 7)
-STATE_CACHE_VERSION = 2
+STATE_CACHE_VERSION = 3
 TIMING_SCHEMA = {
     "cross_query_cache": True,
     "cross_query_coreness_cache": True,
@@ -109,7 +111,6 @@ class HybridCommunityPredictor:
             snapshots,
             alpha=self.feature_config["t_ppr_alpha"],
             beta=self.feature_config["t_ppr_beta"],
-            streaming_only=True,
         )
         self.t_ppr_index = self.t_ppr.streaming_index(
             top_l=self.feature_config["top_l"],
@@ -120,6 +121,9 @@ class HybridCommunityPredictor:
         )
         self.tcs_index = TCSStreamingIndex(
             snapshots, kmax=self.model.kmax
+        )
+        self._core_history = CoreHistoryRing(
+            self.t_ppr.node_ids, self.model.kmax, self.model.core_lookback,
         )
         self._adjacency = {}
         self._current_time = -1
@@ -225,8 +229,7 @@ class HybridCommunityPredictor:
             self._adjacency_arrays(self._adjacency)
         )
         t_ppr_rows = np.flatnonzero(
-            (self.t_ppr_index._state_lengths > 0)
-            | (self.t_ppr_index._norms != 0.0)
+            self.t_ppr_index._last_times >= 0
         ).astype(np.int64, copy=False)
         tcs_rows = np.flatnonzero(
             self.tcs_index._last_times >= 0
@@ -270,6 +273,7 @@ class HybridCommunityPredictor:
                     t_ppr_scores=self.t_ppr_index._state_scores[t_ppr_rows],
                     t_ppr_lengths=self.t_ppr_index._state_lengths[t_ppr_rows],
                     t_ppr_norms=self.t_ppr_index._norms[t_ppr_rows],
+                    t_ppr_last_times=self.t_ppr_index._last_times[t_ppr_rows],
                     tcs_rows=tcs_rows,
                     tcs_penalties=self.tcs_index._penalties[tcs_rows],
                     tcs_times=self.tcs_index._last_times[tcs_rows],
@@ -325,6 +329,7 @@ class HybridCommunityPredictor:
                 "t_ppr_lengths"
             ]
             self.t_ppr_index._norms[t_ppr_rows] = cached["t_ppr_norms"]
+            self.t_ppr_index._last_times[t_ppr_rows] = cached["t_ppr_last_times"]
             self.t_ppr_index.current_time = cache_time
 
             tcs_rows = cached["tcs_rows"]
@@ -368,7 +373,18 @@ class HybridCommunityPredictor:
         )
         return cache_path
 
-    def advance_state(self, t, use_cache=True, auto_save=True):
+    def _merge_history_topology(self, topology):
+        nodes, offsets, neighbors = topology
+        neighbor_ids = np.asarray(nodes, dtype=np.int64)[neighbors].tolist()
+        for row, node in enumerate(nodes):
+            adjacent = self._adjacency.get(node)
+            if adjacent is None:
+                adjacent = self._adjacency[node] = set()
+            start, end = offsets[row], offsets[row + 1]
+            if start != end:
+                adjacent.update(neighbor_ids[start:end])
+
+    def advance_state(self, t, use_cache=True, auto_save=True, *, topology=None):
         """Restore or compute state; persist the first requested time on a miss.
 
         Later times advance in memory without producing one cache per snapshot.
@@ -397,18 +413,14 @@ class HybridCommunityPredictor:
             self._restore_best_state_cache(t)
         target_cache_hit = self._current_time == t
         for snapshot_time in range(self._current_time + 1, t + 1):
-            snapshot = self.snapshots[snapshot_time]
-            for node in snapshot.get("core_dict", {}):
-                self._adjacency.setdefault(node, set())
-            for edge in snapshot["edge_list"]:
-                u, v = edge[0], edge[1]
-                if u == v:
-                    continue
-                self._adjacency.setdefault(u, set()).add(v)
-                self._adjacency.setdefault(v, set()).add(u)
-
-            self.t_ppr_index.advance_to(snapshot_time)
+            observed = topology if snapshot_time == t else None
+            if observed is None:
+                snapshot = self.snapshots[snapshot_time]
+                observed = snapshot_csr(snapshot["edge_list"], snapshot["core_dict"])
+            self._merge_history_topology(observed)
+            self.t_ppr_index.advance_to(snapshot_time, topology=observed)
             self.tcs_index.advance_to(snapshot_time)
+        self._core_history.advance_to(self.snapshots, t)
         self._current_time = t
         if first_cached_advance and auto_save and not target_cache_hit:
             cache_path = self.save_state_cache()
@@ -418,10 +430,10 @@ class HybridCommunityPredictor:
             )
         return time.perf_counter() - started
 
-    def prepare_time(self, t):
+    def prepare_time(self, t, *, topology=None):
         """Advance state and materialize shared features for query time ``t``."""
         # Validate even on cache hits; advance_state also invalidates old context.
-        state_update_s = self.advance_state(t)
+        state_update_s = self.advance_state(t, topology=topology)
         if self._context is not None and self._context.time == t:
             return self._context
         if self._context is not None:
@@ -438,7 +450,7 @@ class HybridCommunityPredictor:
             t_ppr_index=self.t_ppr_index,
             tcs_index=self.tcs_index,
             order=self.model.order,
-            core_lookback=self.model.core_lookback,
+            core_history=self._core_history,
         )
         feature_materialize_s = time.perf_counter() - feature_started
         if isinstance(self.snapshots, SnapshotStore):

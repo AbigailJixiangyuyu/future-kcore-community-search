@@ -42,11 +42,13 @@ def build_parser():
     cutoffs = parser.add_mutually_exclusive_group()
     cutoffs.add_argument("--threshold", type=float)
     parser.add_argument("--batch-size", type=int)
+    parser.add_argument("--split", choices=("validation", "test"), default="test",
+                        help="validation is for Ours configuration selection")
     parser.add_argument("--start-t", type=int)
     parser.add_argument("--max-samples", type=int,
                         help="limit queries, or snapshots with --full-graph-edge-f1")
     parser.add_argument("--timeout-seconds", type=float, default=EVALUATION_TIMEOUT_SECONDS,
-                        help="per evaluation wall limit; default 21600 (6 hours)")
+                        help="per evaluation wall limit; default 28800 (8 hours)")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--candidate-edge-f1-from", type=Path, metavar="BATCH_SUMMARY",
                        help="reproduce candidate edge F1 on a saved community query batch")
@@ -98,6 +100,8 @@ def plan_jobs(args):
         if state["evaluation_options"].get("candidate_edge_f1_from") != source_path:
             raise ValueError("resume must preserve the candidate edge F1 reference batch")
         if not reference_path:
+            if state["evaluation_options"].get("split", "test") != args.split:
+                raise ValueError("resume must preserve evaluation option: split")
             for name in ("start_t", "max_samples", "seed", "pairs_per_class", "threshold"):
                 if state["evaluation_options"].get(name) != getattr(args, name):
                     raise ValueError("resume must preserve evaluation option: " + name)
@@ -123,6 +127,9 @@ def plan_jobs(args):
                     and result.get("community_reference") == reference.get("community_reference")
                 )
                 if (result.get("metrics_protocol") == protocol and same_reference
+                        and (protocol != evaluator.METRICS_PROTOCOL
+                             or (result.get("split") == args.split
+                                 and (Path(old["summary"]).parent / "planned_queries.json").is_file()))
                         and _matching_calibration(args, result)):
                     jobs.append({**old, "result": result, "reused": True, "reused_from": str(source)})
                     continue
@@ -146,7 +153,7 @@ def plan_jobs(args):
 
 def _state(args, jobs):
     options = {name: getattr(args, name) for name in (
-        "device", "threads", "seed", "batch_size", "start_t", "max_samples",
+        "device", "threads", "seed", "batch_size", "split", "start_t", "max_samples",
         "timeout_seconds",
     )}
     options["threshold"] = args.threshold
@@ -202,7 +209,7 @@ def evaluation_command(args, job, output):
             command.extend(["--checkpoint", job["checkpoint"]])
         if args.full_graph_edge_f1:
             command.append("--full-graph-edge-f1")
-        names = ("device", "threads", "seed", "batch_size", "start_t", "max_samples",
+        names = ("device", "threads", "seed", "batch_size", "split", "start_t", "max_samples",
                  "timeout_seconds", "pairs_per_class", "threshold")
     for name in names:
         value = getattr(args, name)
@@ -216,7 +223,7 @@ def _run_evaluation(command, *, timeout_seconds, **kwargs):
     return wait_for_evaluation(process, timeout_seconds)
 
 
-def _result(job, summary_path, *, exceeded, timeout_seconds, wall_s):
+def _result(job, summary_path, *, exceeded, timeout_seconds, wall_s, args=None):
     full_graph = job.get("metrics_protocol") in (full_graph_edge_f1.PROTOCOL,
                                                   full_graph_edge_f1.SAMPLED_PROTOCOL)
     if summary_path.is_file():
@@ -259,6 +266,15 @@ def _result(job, summary_path, *, exceeded, timeout_seconds, wall_s):
                       truncation_reason="evaluation_time_limit", timeout_enforced_by="supervisor",
                       finished_at=datetime.now(timezone.utc).isoformat(), wall_s=wall_s)
         result.pop("error", None)
+    if result.get("status") == "timed_out" and not full_graph and not job.get("community_reference"):
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        if args is not None and "planned_queries" not in result:
+            samples, cohort = evaluator._cohort(job, args)
+            result.update(cohort)
+            evaluator.write_query_plan(summary_path.parent, samples)
+        evaluator.summarize_progress(result, summary_path.parent)
+        evaluator._write_json(summary_path, result)
+    elif result.get("timeout_enforced_by") == "supervisor":
         summary_path.parent.mkdir(parents=True, exist_ok=True)
         evaluator._write_json(summary_path, result)
     return result
@@ -310,7 +326,7 @@ def run_batch(args, jobs):
             job["returncode"] = code
             result = _result(job, summary_path, exceeded=exceeded,
                              timeout_seconds=args.timeout_seconds,
-                             wall_s=time.perf_counter() - job_started)
+                             wall_s=time.perf_counter() - job_started, args=args)
             job["result"] = result
             if ((code == 0 or exceeded) and result.get("status") in TERMINAL_RESULTS):
                 job["status"] = result["status"]
@@ -357,6 +373,8 @@ def main(argv=None):
         parser.error("threads and batch size must be positive")
     if args.max_samples is not None and args.max_samples < 1:
         parser.error("max-samples must be positive")
+    if args.split == "validation" and methods != ["Ours"]:
+        parser.error("validation split requires --methods Ours")
     def valid(value):
         return math.isfinite(value) and value >= 0 and (args.methods == ["EAGLE"] or value <= 1)
     if args.threshold is not None and not valid(args.threshold):

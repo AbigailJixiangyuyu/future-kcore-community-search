@@ -7,7 +7,7 @@ import subprocess
 import time
 
 
-EVALUATION_TIMEOUT_SECONDS = 6 * 60 * 60
+EVALUATION_TIMEOUT_SECONDS = 8 * 60 * 60
 FINALIZE_GRACE_SECONDS = 10
 
 

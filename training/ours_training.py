@@ -22,7 +22,6 @@ from methods.ours import (
     HybridCorenessPredictor,
     cumulative_ordinal_targets,
 )
-from methods.t_ppr import TemporalPPR
 from training.ours_features import (
     _load_or_prepare_features,
     _model_batch,
@@ -62,13 +61,14 @@ def train(args):
         val_ratio=args.val_ratio,
         max_nodes_per_time=args.max_nodes_per_time,
         seed=args.seed,
+        include_test=not getattr(args, "validation_only", False),
     )
     print(
         "[samples] "
         + " ".join(f"{split}={len(items)}" for split, items in samples.items())
     )
-    if any(not samples[split] for split in ("train", "val", "test")):
-        raise ValueError("train, validation, and test splits must all be non-empty")
+    if any(not items for items in samples.values()):
+        raise ValueError("each requested split must be non-empty")
 
     feature_config = {
         "numeric_dtype": "float32",
@@ -79,6 +79,7 @@ def train(args):
         "hmax": hmax,
         "t_ppr_alpha": args.t_ppr_alpha,
         "t_ppr_beta": args.t_ppr_beta,
+        "t_ppr_decay_clock": "snapshot_index",
         "min_probability": args.min_probability,
         "core_lookback": args.core_lookback,
         "max_nodes_per_time": args.max_nodes_per_time,
@@ -87,11 +88,6 @@ def train(args):
         "split_rule": split_config["split_rule"],
         "seed": args.seed,
     }
-    t_ppr = TemporalPPR(
-        snapshots,
-        alpha=args.t_ppr_alpha,
-        beta=args.t_ppr_beta,
-    )
     cache_dir = (None if getattr(args, "fresh_features", False)
                  else slices_dir / "model_cache" / "features")
     arrays, structure_table = _load_or_prepare_features(
@@ -101,7 +97,6 @@ def train(args):
         kmax,
         hmax,
         feature_config,
-        t_ppr,
     )
 
     loaders = {
@@ -194,11 +189,13 @@ def train(args):
     validation = evaluate_model(
         model, loaders["val"], structure_table, criterion, device, kmax
     )
-    test = evaluate_model(
-        model, loaders["test"], structure_table, criterion, device, kmax
-    )
     _print_metrics("validation", validation)
-    _print_metrics("test", test)
+    metrics = {"validation": validation}
+    if "test" in loaders:
+        metrics["test"] = evaluate_model(
+            model, loaders["test"], structure_table, criterion, device, kmax
+        )
+        _print_metrics("test", metrics["test"])
 
     output_path = Path(args.output) if args.output else (
         slices_dir / "model_cache" / "hybrid_coreness.pt"
@@ -228,7 +225,7 @@ def train(args):
             "best_epoch": best_epoch,
             "epochs_run": epoch,
         },
-        "metrics": {"validation": validation, "test": test},
+        "metrics": metrics,
     }
     torch.save(checkpoint, str(output_path))
     metrics_path = output_path.with_suffix(".json")

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from numba import njit
 
 from datasets.baseline_split import training_boundaries
 from methods.t_ppr import TemporalPPR
@@ -39,6 +40,82 @@ class CurrentSnapshotStructureFeatureTable:
         return len(self.values)
 
 
+class CoreHistoryRing:
+    """Keep recent observed cores aligned to the shared, sorted node index."""
+
+    def __init__(self, node_ids, kmax, lookback):
+        if lookback <= 0:
+            raise ValueError("lookback must be positive")
+        self.lookback = lookback
+        self.current_time = -1
+        self._node_ids = node_ids
+        self._kmax = kmax
+        self._values = np.zeros((lookback, len(node_ids)), dtype=np.int64)
+        # T-PPR indexes edge endpoints; isolated nodes still have core tokens.
+        self._isolates = [{} for _ in range(lookback)]
+
+    def _rows(self, nodes):
+        rows = np.searchsorted(self._node_ids, nodes)
+        found = rows < len(self._node_ids)
+        found[found] &= self._node_ids[rows[found]] == nodes[found]
+        return rows, found
+
+    def advance_to(self, snapshots, t):
+        if t < self.current_time:
+            raise ValueError("core history cannot move backwards")
+        # On a cold start, cache restore or jump, only build the required window.
+        start = max(self.current_time + 1, t - self.lookback + 1)
+        for step in range(start, t + 1):
+            cores = snapshots[step]["core_dict"]
+            ids = np.fromiter(cores, dtype=np.int64, count=len(cores))
+            values = np.fromiter(cores.values(), dtype=np.int64, count=len(cores))
+            if np.any(values < 0) or np.any(values > self._kmax):
+                raise ValueError("snapshot coreness is outside [0, kmax]")
+            rows, found = self._rows(ids)
+            slot = step % self.lookback
+            row = self._values[slot]
+            row.fill(0)
+            row[rows[found]] = values[found]
+            self._isolates[slot] = dict(zip(ids[~found], values[~found])) if not found.all() else {}
+            self.current_time = step
+
+    def fill(self, nodes, out):
+        """Fill a zero-initialized output in newest-to-oldest order."""
+        width = min(self.lookback, self.current_time + 1)
+        if not width or not len(nodes):
+            return
+        slots = (self.current_time - np.arange(width)) % self.lookback
+        rows, found = self._rows(nodes)
+        if found.all():
+            out[:, :width] = self._values[slots[:, None], rows].T
+        else:
+            out[found, :width] = self._values[slots[:, None], rows[found]].T
+            missing = nodes[~found]
+            for lag, slot in enumerate(slots):
+                extra = self._isolates[slot]
+                if extra:
+                    out[~found, lag] = [extra.get(node, 0) for node in missing]
+
+
+@njit(cache=True, nogil=True)
+def _structure_row_indices(known, neighbors, mask):
+    rows = {}
+    for position in range(len(known)):
+        rows[known[position]] = position + 2
+    indices = np.zeros(mask.shape, dtype=np.int32)
+    for row in range(mask.shape[0]):
+        for column in range(mask.shape[1]):
+            if mask[row, column]:
+                indices[row, column] = rows.get(neighbors[row, column], 1)
+    return indices
+
+
+def warmup_structure_row_index():
+    _structure_row_indices(np.empty(0, dtype=np.int64),
+                           np.empty((0, 0), dtype=np.int64),
+                           np.empty((0, 0), dtype=np.bool_))
+
+
 def _current_structure_table(temporal_ppr, order, hmax, t, influences):
     """Map selected neighbor IDs to G_t, never to their T-PPR event times."""
     snapshot = temporal_ppr.snapshots[t]
@@ -51,15 +128,7 @@ def _current_structure_table(temporal_ppr, order, hmax, t, influences):
     # closed neighborhood is itself with zero h-index/core in each group.
     values[1, ::hmax + 1] = 1.0
     values[2:] = cached["values"]
-    mask = influences["mask"]
-    requested = influences["nodes"][mask]
-    positions = np.searchsorted(known, requested)
-    found = positions < len(known)
-    found[found] &= known[positions[found]] == requested[found]
-    selected = np.ones(len(requested), dtype=np.int32)
-    selected[found] = positions[found] + 2
-    indices = np.zeros(mask.shape, dtype=np.int32)
-    indices[mask] = selected
+    indices = _structure_row_indices(known, influences["nodes"], influences["mask"])
     return indices, CurrentSnapshotStructureFeatureTable(values)
 
 
@@ -146,6 +215,8 @@ def build_coreness_samples(
     val_ratio=0.15,
     max_nodes_per_time=None,
     seed=42,
+    *,
+    include_test=True,
 ):
     """Build ``(u, t) -> c_(t+1)(u)`` samples without future-node leakage.
 
@@ -162,15 +233,17 @@ def build_coreness_samples(
     times_by_split = prediction_time_splits(
         len(snapshots), train_ratio=train_ratio, val_ratio=val_ratio
     )
+    if not include_test:
+        del times_by_split["test"]
     split_by_time = {
         time: split
         for split, times in times_by_split.items()
         for time in times
     }
-    samples = {"train": [], "val": [], "test": []}
+    samples = {split: [] for split in times_by_split}
     observed_nodes = set()
 
-    for time in range(len(snapshots) - 1):
+    for time, split in split_by_time.items():
         observed_nodes.update(snapshots[time]["core_dict"])
         candidates = np.array(sorted(observed_nodes), dtype=np.int64)
         if max_nodes_per_time is not None and len(candidates) > max_nodes_per_time:
@@ -182,7 +255,6 @@ def build_coreness_samples(
             )
 
         next_core = snapshots[time + 1]["core_dict"]
-        split = split_by_time[time]
         samples[split].extend(
             CorenessSample(
                 node=int(node),
@@ -197,39 +269,45 @@ def build_coreness_samples(
 def add_core_history_tokens(
     arrays, snapshots, kmax, lookback=DEFAULT_CORE_HISTORY
 ):
-    """Attach recent coreness token IDs to sample feature arrays in place."""
+    """Batch sample history by time, preserving order and duplicate samples."""
     if lookback <= 0:
         raise ValueError("lookback must be positive")
     nodes = arrays.get("nodes")
     times = arrays.get("times")
     if nodes is None or times is None or len(nodes) != len(times):
         raise ValueError("arrays must contain aligned nodes and times")
-    # Missing nodes and positions before the first snapshot have coreness zero.
+    nodes, times = np.asarray(nodes, dtype=np.int64), np.asarray(times, dtype=np.int64)
     history = np.zeros((len(nodes), lookback), dtype=np.int64)
-    history_time = None
-    history_cores = ()
-    for row, (node_value, time_value) in enumerate(zip(nodes, times)):
-        node = int(node_value)
-        time = int(time_value)
-        if time != history_time:
-            # Borrow at most one history window. Drop the previous references
-            # before loading another; never pin all training-time snapshots.
-            history_cores = ()
-            core_dict = None
-            history_cores = tuple(
-                snapshots[snapshot_time]["core_dict"]
-                for snapshot_time in range(time, max(-1, time - lookback), -1)
-            )
-            history_time = time
-        for lag, core_dict in enumerate(history_cores):
-            if node not in core_dict:
-                continue
-            coreness = int(core_dict[node])
-            if coreness < 0 or coreness > kmax:
-                raise ValueError("snapshot coreness is outside [0, kmax]")
-            history[row, lag] = coreness
+    if len(nodes):
+        order = np.argsort(times, kind="stable")
+        times_sorted = times[order]
+        cuts = np.flatnonzero(times_sorted[1:] != times_sorted[:-1]) + 1
+        for rows in np.split(order, cuts):
+            t = int(times[rows[0]])
+            unique_nodes, inverse = np.unique(nodes[rows], return_inverse=True)
+            history[rows] = _core_history_for_nodes(snapshots, unique_nodes, t, kmax, lookback)[inverse]
     arrays["core_history"] = history
     return arrays
+
+
+def _core_history_for_nodes(snapshots, nodes, t, kmax, lookback):
+    """Scatter recent cores into sorted, unique node rows and zero-fill gaps."""
+    if lookback <= 0:
+        raise ValueError("lookback must be positive")
+    history = np.zeros((len(nodes), lookback), dtype=np.int64)
+    if not len(nodes):
+        return history
+    for lag, step in enumerate(range(t, max(-1, t - lookback), -1)):
+        cores = snapshots[step]["core_dict"]
+        ids = np.fromiter(cores, dtype=np.int64, count=len(cores))
+        positions = np.searchsorted(nodes, ids)
+        found = positions < len(nodes)
+        found[found] &= nodes[positions[found]] == ids[found]
+        values = np.fromiter(cores.values(), dtype=np.int64, count=len(cores))[found]
+        if np.any(values < 0) or np.any(values > kmax):
+            raise ValueError("snapshot coreness is outside [0, kmax]")
+        history[positions[found], lag] = values
+    return history
 
 
 def _empty_indexed_feature_arrays(sample_count, kmax, top_l,
@@ -260,10 +338,10 @@ def prepare_feature_arrays_by_split(
     t_ppr_alpha=0.3,
     t_ppr_beta=0.5,
     min_probability=1e-8,
-    t_ppr=None,
     progress=None,
     structure_table_path=None,
     recompute_structures=False,
+    core_lookback=DEFAULT_CORE_HISTORY,
 ):
     """Build indexed split features with one incremental T-PPR scan.
 
@@ -285,7 +363,7 @@ def prepare_feature_arrays_by_split(
     queries_by_time = defaultdict(set)
 
     for split, samples in samples_by_split.items():
-        arrays = _empty_indexed_feature_arrays(len(samples), kmax, top_l)
+        arrays = _empty_indexed_feature_arrays(len(samples), kmax, top_l, lookback=core_lookback)
         arrays_by_split[split] = arrays
         for index, sample in enumerate(samples):
             arrays["labels"][index] = sample.label
@@ -293,7 +371,7 @@ def prepare_feature_arrays_by_split(
             arrays["times"][index] = sample.time
             locations[(sample.node, sample.time)].append((split, index))
             queries_by_time[sample.time].add(sample.node)
-        add_core_history_tokens(arrays, snapshots, kmax)
+        add_core_history_tokens(arrays, snapshots, kmax, lookback=core_lookback)
 
     tcs_index = TCSStreamingIndex(snapshots, kmax=kmax)
     for time in sorted(queries_by_time):
@@ -310,9 +388,7 @@ def prepare_feature_arrays_by_split(
     done = 0
     structure_indices = {}
     structure_keys = [None]
-    t_ppr = t_ppr or TemporalPPR(
-        snapshots, alpha=t_ppr_alpha, beta=t_ppr_beta
-    )
+    t_ppr = TemporalPPR(snapshots, alpha=t_ppr_alpha, beta=t_ppr_beta)
     for node, time, influences in t_ppr.incremental_top_neighbors(
         queries_by_time,
         top_l=top_l,
@@ -390,7 +466,8 @@ def prepare_inference_feature_table(
     t_ppr_index,
     tcs_index,
     order=4,
-    core_lookback=DEFAULT_CORE_HISTORY,
+    *,
+    core_history,
 ):
     """Materialize every requested node's indexed model input at one time.
 
@@ -404,6 +481,8 @@ def prepare_inference_feature_table(
         raise ValueError("t_ppr_index must be advanced exactly to t")
     if tcs_index.current_time != t:
         raise ValueError("tcs_index must be advanced exactly to t")
+    if core_history.current_time != t:
+        raise ValueError("core history must be advanced exactly to t")
     if kmax <= 0:
         raise ValueError("kmax must be positive")
     if hmax < 0:
@@ -412,13 +491,11 @@ def prepare_inference_feature_table(
     nodes = np.asarray(sorted(set(nodes)), dtype=np.int64)
     top_l = t_ppr_index.top_l
     arrays = _empty_indexed_feature_arrays(
-        len(nodes), kmax, top_l, lookback=core_lookback
+        len(nodes), kmax, top_l, lookback=core_history.lookback
     )
     arrays["nodes"] = nodes
     arrays["times"].fill(t)
-    add_core_history_tokens(
-        arrays, snapshots, kmax, lookback=core_lookback
-    )
+    core_history.fill(nodes, arrays["core_history"])
     if len(nodes):
         arrays["temporal"][:] = tcs_index.representations(nodes).astype(
             np.float32, copy=False

@@ -55,15 +55,19 @@ def _edge_array(edges, cores):
     return values
 
 
-def _read_edges(path, cores):
+def _read_edge_endpoints(path):
     with np.load(str(path), allow_pickle=False) as archive:
         values = archive["endpoints"]
     if (values.ndim != 2 or values.shape[1] != 2
             or values.dtype.kind not in ("u", "i")
             or values.dtype.itemsize not in (2, 4, 8)):
         raise ValueError("Invalid compact edge array")
+    return values
+
+
+def _read_edges(path, cores):
     return [(int(u), int(v), min(cores[int(u)], cores[int(v)]))
-            for u, v in values]
+            for u, v in _read_edge_endpoints(path)]
 
 
 def _write_edges(path, edges, cores):
@@ -253,6 +257,13 @@ class SnapshotStore(Sequence):
         if not 0 <= time < len(self):
             raise IndexError(time)
         self._observed_snapshot = (time, snapshot)
+
+    def observed_topology(self, time):
+        """Read endpoints only; use the core partition's keys to retain isolates."""
+        nodes = self._load(time, "core")["core_dict"].keys()
+        values = _read_edge_endpoints(self.directory / "{}-edges.npz".format(time))
+        edges = [(int(u), int(v)) for u, v in values]
+        return nodes, edges
 
     def set_core_lookback(self, lookback):
         if lookback <= 0:

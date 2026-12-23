@@ -52,7 +52,7 @@ def _model_batch(batch, structure_table, device):
 def _feature_cache_stem(kmax, hmax, config):
     max_nodes = config["max_nodes_per_time"]
     return (
-        f"hybrid_features_v9_float32_current_snapshot_tsplit_v2_k{kmax}_h{hmax}_n{max_nodes}_l{config['top_l']}_"
+        f"hybrid_features_v10_float32_current_snapshot_tsplit_v2_k{kmax}_h{hmax}_n{max_nodes}_l{config['top_l']}_"
         f"ik{config['t_ppr_internal_top_k']}_"
         f"o{config['order']}_a{config['t_ppr_alpha']}_"
         f"b{config['t_ppr_beta']}_p{config['min_probability']}_"
@@ -68,12 +68,13 @@ def _load_or_prepare_features(
     kmax,
     hmax,
     config,
-    t_ppr,
 ):
     cache_paths = {}
     structure_cache_path = None
     if cache_dir is not None:
         cache_stem = _feature_cache_stem(kmax, hmax, config)
+        if "test" not in samples_by_split:
+            cache_stem += "_through_val"
         cache_paths = {
             split: cache_dir / f"{cache_stem}_{split}.npz"
             for split in samples_by_split
@@ -128,22 +129,17 @@ def _load_or_prepare_features(
         t_ppr_alpha=config["t_ppr_alpha"],
         t_ppr_beta=config["t_ppr_beta"],
         min_probability=config["min_probability"],
-        t_ppr=t_ppr,
         progress=report,
         structure_table_path=structure_cache_path,
         recompute_structures=cache_dir is None,
+        core_lookback=config["core_lookback"],
     )
-    for split_arrays in arrays.values():
-        add_core_history_tokens(
-            split_arrays,
-            snapshots,
-            kmax,
-            lookback=config["core_lookback"],
-        )
     if cache_dir is None:
         return arrays, structure_table
     for split, cache_path in cache_paths.items():
-        np.savez_compressed(str(cache_path), **arrays[split])
+        temporary = cache_path.with_suffix(".tmp.npz")
+        np.savez_compressed(str(temporary), **arrays[split])
+        temporary.replace(cache_path)
         print(f"[features] Cached {split}: {cache_path}")
     print(
         f"[features] Cached {len(structure_table)} shared structures: "

@@ -22,16 +22,17 @@ if str(ROOT) not in sys.path:
 from scripts.baseline_training_batch import DATASETS, FORMAL_DATASETS
 from datasets.baseline_split import CURRENT_SPLIT
 from methods.baseline_names import FORMAL
+from scripts.evaluation_resources import EvaluationResources, empty_report
 from scripts.evaluation_timeout import (
     EVALUATION_TIMEOUT_SECONDS, EvaluationInterrupted, EvaluationTimedOut, evaluation_deadline,
 )
 from scripts.training_metrics import training_time_metrics
 
 METHODS = ("Ours",) + FORMAL
-METRICS_PROTOCOL = "community_eval_v3_snapshot_prediction_cache"
+METRICS_PROTOCOL = "community_eval_v6_observed_topology_updates"
 
 
-def resolve_spec(dataset, method, *, root=ROOT, checkpoint=None):
+def resolve_spec(dataset, method, *, root=ROOT, checkpoint=None, allow_ours_variant=False):
     if dataset not in DATASETS:
         raise ValueError("unknown dataset: " + dataset)
     if method not in METHODS:
@@ -99,6 +100,8 @@ def resolve_spec(dataset, method, *, root=ROOT, checkpoint=None):
                     add(Path(job["artifact"]) / "best.pt", **fields)
     if checkpoint is not None:
         path = Path(checkpoint).resolve()
+        if method == "Ours" and allow_ours_variant:
+            add(path)
         if path not in candidates:
             raise ValueError("checkpoint is not available for {} x {}: {}".format(dataset, method, path))
         return candidates[path]
@@ -110,7 +113,9 @@ def resolve_spec(dataset, method, *, root=ROOT, checkpoint=None):
 
 def _resolve_args_spec(args):
     checkpoint = getattr(args, "checkpoint", None)
-    spec = (resolve_spec(args.dataset, args.method, checkpoint=checkpoint)
+    variant = args.method == "Ours" and getattr(args, "split", "test") == "validation"
+    options = {"allow_ours_variant": True} if variant else {}
+    spec = (resolve_spec(args.dataset, args.method, checkpoint=checkpoint, **options)
             if checkpoint is not None else resolve_spec(args.dataset, args.method))
     if args.method not in FORMAL:
         if args.threshold is None:
@@ -146,9 +151,11 @@ def build_parser():
     parser.add_argument("--output-dir", type=Path, help="new/empty result directory")
     parser.add_argument("--checkpoint", type=Path,
                         help="pin an existing checkpoint for this dataset and method")
-    parser.add_argument("--start-t", type=int, help="default: floor(0.85 * snapshot_count)")
+    parser.add_argument("--split", choices=("validation", "test"), default="test",
+                        help="validation is for Ours configuration selection")
+    parser.add_argument("--start-t", type=int, help="start within the selected split's input window")
     parser.add_argument("--max-samples", type=int,
-                        help="limit queries, or snapshots with --full-graph-edge-f1")
+                        help="limit queries, or snapshots in a snapshot-only mode")
     cutoffs = parser.add_mutually_exclusive_group()
     cutoffs.add_argument("--threshold", type=float, help="explicit diagnostic cutoff instead of calibration")
     cutoffs.add_argument("--calibrate", action="store_true",
@@ -157,12 +164,14 @@ def build_parser():
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--timeout-seconds", type=float, default=EVALUATION_TIMEOUT_SECONDS,
-                        help="whole evaluation time limit; default 21600 (6 hours)")
+                        help="whole evaluation time limit; default 28800 (8 hours)")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--candidate-edge-f1-from", type=Path, metavar="BATCH_SUMMARY",
                        help="reproduce candidate edge F1 on a saved community query batch")
     scope.add_argument("--full-graph-edge-f1", action="store_true",
                        help="evaluate pairs from the full observed graph per next snapshot")
+    scope.add_argument("--snapshot-updates-only", action="store_true",
+                       help="time consecutive snapshot updates without executing queries")
     parser.add_argument("--pairs-per-class", type=int,
                         help="with --full-graph-edge-f1, sample this many positives and negatives each")
     parser.add_argument("--describe", action="store_true",
@@ -185,39 +194,101 @@ def _output_directory(args):
         parent.mkdir(parents=True, exist_ok=True)
         output = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d_%H%M%S") + "_",
                                        dir=parent))
-    if (output / "summary.json").exists():
-        raise FileExistsError("refusing to overwrite existing evaluation: " + str(output / "summary.json"))
+    if any((output / name).exists() for name in ("summary.json", "queries.jsonl", "snapshot_updates.jsonl")):
+        raise FileExistsError("refusing to overwrite existing evaluation: " + str(output))
     return output
 
 
 def _cohort(spec, args):
     from community.evaluation import select_samples
-    from datasets.baseline_eval import query_set_sha256
-    samples, start_t, count = select_samples(
-        spec["slices_dir"], start_t=args.start_t, max_samples=args.max_samples,
-    )
+    from datasets.baseline_eval import evaluation_window, query_set_sha256
+    from datasets.dataset_builder import load_time_slice_manifest
+
+    split = getattr(args, "split", "test")
+    snapshots_only = getattr(args, "snapshot_updates_only", False)
+    if snapshots_only:
+        count = len(load_time_slice_manifest(spec["slices_dir"])["slices"])
+        start, window_end = evaluation_window(count, split, args.start_t)
+        samples = []
+        end = min(window_end, start + args.max_samples - 1) if args.max_samples else window_end
+    else:
+        samples, start, count = select_samples(
+            spec["slices_dir"], split=split, start_t=args.start_t, max_samples=args.max_samples,
+        )
+        _, window_end = evaluation_window(count, split)
+        end = int(samples[-1]["t"]) if args.max_samples and samples else window_end
+    window_start, _ = evaluation_window(count, split)
     return samples, {
-        "snapshot_count": count, "start_t": start_t, "planned_queries": len(samples),
-        "query_set_sha256": query_set_sha256(samples),
+        "split": split, "snapshot_count": count, "start_t": start,
+        "split_input_start_t": window_start, "split_input_end_t": window_end,
+        "split_target_start_t": window_start + 1, "split_target_end_t": window_end + 1,
+        "snapshot_update_start_t": start, "snapshot_update_end_t": end,
+        "planned_snapshot_updates": end - start + 1, "planned_queries": len(samples),
+        "planned_query_set_sha256": query_set_sha256(samples),
         "query_time_count": len({int(s["t"]) for s in samples}),
-        "sample_scope": "shared_community_eval_non_empty_only",
+        "sample_scope": ("snapshot_updates_only" if snapshots_only else
+                         "shared_community_eval_non_empty_only"),
         "query_order": "t_then_k_then_q", "max_samples": args.max_samples,
     }
+
+
+def _append_record(path, record):
+    with path.open("a") as stream:
+        stream.write(json.dumps(record) + "\n")
+
+
+def write_query_plan(output, samples):
+    _write_json(output / "planned_queries.json", [
+        {"q": int(s["query"]), "k": int(s["k"]), "t": int(s["t"])} for s in samples
+    ])
+
+
+def _read_records(path):
+    if not path.exists():
+        return []
+    with path.open() as stream:
+        # A hard kill can leave a truncated final line.
+        return [json.loads(line) for line in stream if line.endswith("\n")]
+
+
+def summarize_progress(summary, output):
+    from community.evaluation import aggregate_records
+    from community.snapshot_updates import aggregate_snapshot_updates
+    from datasets.baseline_eval import query_set_sha256
+
+    records = _read_records(output / "queries.jsonl")
+    updates = _read_records(output / "snapshot_updates.jsonl")
+    planned_queries = summary.get("planned_queries")
+    planned_updates = summary.get("planned_snapshot_updates")
+    summary.update(aggregate_records(records),
+                   **aggregate_snapshot_updates(updates, planned_updates),
+                   completed_queries=len(records),
+                   query_coverage=len(records) / planned_queries if planned_queries else None,
+                   snapshot_update_coverage=len(updates) / planned_updates if planned_updates else None,
+                   query_set_sha256=query_set_sha256([dict(r, query=r["q"]) for r in records]))
+    resource_path = output / "resource_peaks.json"
+    report = json.loads(resource_path.read_text()) if resource_path.is_file() else empty_report()
+    peaks = [phase["peak_gpu_memory_mib"] for phase in report["phases"].values()
+             if phase["peak_gpu_memory_mib"] is not None]
+    report.update(peak_gpu_memory_mib=max(peaks, default=None),
+                  peak_scope="observed_until_timeout" if summary["status"] == "timed_out"
+                  else "observed_during_evaluation")
+    summary["gpu_memory"] = report
 
 
 def run_evaluation(args, *, spec=None):
     output = _output_directory(args)
     summary_path = output / "summary.json"
     wall_start = time.perf_counter()
-    from community.evaluation import BATCH_SIZES, TIMING_SCOPE, aggregate_records
+    from community.evaluation import BATCH_SIZES, TIMING_SCOPE
     from community.snapshot_updates import (
-        SNAPSHOT_UPDATE_SCOPE, aggregate_snapshot_updates, initialize_history, update_snapshot,
+        SNAPSHOT_UPDATE_SCOPE, initialize_history, update_snapshot,
     )
-    from datasets.baseline_eval import query_set_sha256
 
     summary = {
         "dataset": args.dataset, "dataset_display_name": args.dataset,
         "method": args.method, "display_name": args.method, "status": "running",
+        "split": getattr(args, "split", "test"),
         "metrics_protocol": METRICS_PROTOCOL,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "timing_clock": "perf_counter", "timing_scope": TIMING_SCOPE,
@@ -227,8 +298,12 @@ def run_evaluation(args, *, spec=None):
         "serialization_in_query_time": False, "query_preparation_in_query_time": True,
         "snapshot_updates_in_query_time": False,
         "snapshot_update_scope": SNAPSHOT_UPDATE_SCOPE,
-        "snapshot_update_average_scope": "completed_snapshots_in_contiguous_test_window",
-        "derived_snapshot_features_recomputed": True,
+        "snapshot_update_average_scope": "completed_snapshots_in_selected_window",
+        "snapshot_updates_only": args.snapshot_updates_only,
+        "snapshot_graph_rebuilt_during_update": False,
+        "observed_core_recomputed": True,
+        "observed_k_core_components_recomputed": args.method != "Ours",
+        "derived_snapshot_features_recomputed": args.method == "Ours",
         "history_initialization_in_snapshot_update_time": False,
         "snapshot_file_io_in_update_time": False,
         "inference_batch_size": args.batch_size or BATCH_SIZES[args.method],
@@ -237,22 +312,18 @@ def run_evaluation(args, *, spec=None):
         "timeout_seconds": args.timeout_seconds, "timeout_scope": "whole_evaluation_wall_time",
         "truncated": False,
     }
-    records = []
-    snapshot_records = []
-    planned_updates = 0
-    samples = []
+    completed_queries = completed_updates = 0
+    resources = None
 
     def persist():
-        summary.update(aggregate_records(records),
-                       **aggregate_snapshot_updates(snapshot_records, planned_updates),
-                       completed_queries=len(records),
-                       query_set_sha256=query_set_sha256(samples[:len(records)]),
-                       wall_s=time.perf_counter() - wall_start)
+        summarize_progress(summary, output)
+        summary["wall_s"] = time.perf_counter() - wall_start
         _write_json(summary_path, summary)
 
-    persist()
+    _write_json(summary_path, summary)
     try:
         with evaluation_deadline(args.timeout_seconds, wall_start):
+            import networkit as nk
             import numpy as np
             import torch
             from community.evaluation import build_predictor, iter_query_records, synchronize
@@ -268,12 +339,11 @@ def run_evaluation(args, *, spec=None):
             if args.method != "Ours":
                 summary.update(threshold=args.threshold, threshold_calibrated=spec.get("threshold_calibrated", False))
             samples, cohort = _cohort(spec, args)
-            summary.update(cohort, planned_query_set_sha256=query_set_sha256(samples))
-            end_t = (max(int(sample["t"]) for sample in samples)
-                     if args.max_samples and samples else cohort["snapshot_count"] - 2)
-            planned_updates = end_t - cohort["start_t"] + 1
-            summary.update(snapshot_update_start_t=cohort["start_t"], snapshot_update_end_t=end_t)
-            summary["query_set_sha256"] = query_set_sha256([])
+            summary.update(cohort)
+            end_t = cohort["snapshot_update_end_t"]
+            planned_updates = cohort["planned_snapshot_updates"]
+            write_query_plan(output, samples)
+            persist()
             device = "cuda:0" if args.device == "auto" and torch.cuda.is_available() else args.device
             if device == "auto":
                 device = "cpu"
@@ -285,11 +355,15 @@ def run_evaluation(args, *, spec=None):
             np.random.seed(args.seed)
             torch.manual_seed(args.seed)
             torch.set_num_threads(args.threads)
+            nk.setNumberOfThreads(args.threads)
             summary["phase"] = "loading_model"
             persist()
             print("{} x {}: {} queries, checkpoint={}".format(
                 summary["dataset_display_name"], summary["display_name"],
                 len(samples), spec["checkpoint"]), flush=True)
+            resources = EvaluationResources(output / "resource_peaks.json",
+                                            cuda=summary["cuda_synchronized"], write_json=_write_json)
+            resources.set_phase("load_and_history")
             load_started = time.perf_counter()
             predictor = build_predictor(spec, device=device, threshold=args.threshold,
                                         batch_size=args.batch_size)
@@ -298,8 +372,9 @@ def run_evaluation(args, *, spec=None):
             summary["phase"] = "initializing_history"
             persist()
             summary["history_initialization_s"] = initialize_history(
-                predictor, cohort["start_t"], device=device)
+                predictor, cohort["start_t"], method=args.method, device=device)
             summary["initialization_s"] = summary["load_s"] + summary["history_initialization_s"]
+            resources.set_phase("updates_and_queries")
             samples_by_t = {}
             for sample in samples:
                 samples_by_t.setdefault(int(sample["t"]), []).append(sample)
@@ -309,22 +384,26 @@ def run_evaluation(args, *, spec=None):
                 update = update_snapshot(predictor, t, method=args.method, device=device)
                 if time.perf_counter() - wall_start >= args.timeout_seconds:
                     raise EvaluationTimedOut()
-                snapshot_records.append(update)
-                summary["phase"] = "queries"
+                _append_record(output / "snapshot_updates.jsonl", update)
+                completed_updates += 1
+                if not args.snapshot_updates_only:
+                    summary["phase"] = "queries"
                 persist()
                 print("snapshot_updates={}/{} t={} last_update_s={:.6f}".format(
-                    len(snapshot_records), planned_updates, t, update["snapshot_update_s"]), flush=True)
+                    completed_updates, planned_updates, t, update["snapshot_update_s"]), flush=True)
+                if args.snapshot_updates_only:
+                    continue
                 for record, _result in iter_query_records(
                         predictor, samples_by_t.get(t, ()), device=device):
                     if time.perf_counter() - wall_start >= args.timeout_seconds:
                         raise EvaluationTimedOut()
-                    records.append(record)
-                    # Persist completed work even when the next update/query times out.
-                    persist()
-                    if len(records) == 1 or len(records) % 100 == 0 or len(records) == len(samples):
+                    _append_record(output / "queries.jsonl", record)
+                    completed_queries += 1
+                    if completed_queries == 1 or completed_queries % 100 == 0 or completed_queries == len(samples):
+                        persist()
                         print("queries={}/{} t={} last_query_s={:.6f}".format(
-                            len(records), len(samples), record["t"], record["query_s"]), flush=True)
-            summary["status"] = "complete" if samples else "no_samples"
+                            completed_queries, len(samples), record["t"], record["query_s"]), flush=True)
+            summary["status"] = "complete" if samples or args.snapshot_updates_only else "no_samples"
             summary["phase"] = "finished"
             return 0
     except EvaluationTimedOut:
@@ -339,8 +418,12 @@ def run_evaluation(args, *, spec=None):
         traceback.print_exc()
         return 1
     finally:
+        if resources is not None:
+            resources.stop()
         summary["finished_at"] = datetime.now(timezone.utc).isoformat()
         persist()
+        if args.snapshot_updates_only:
+            _write_json(output / "snapshot_updates.json", _read_records(output / "snapshot_updates.jsonl"))
         print("status={} results={}".format(summary["status"], output), flush=True)
 
 
@@ -351,8 +434,11 @@ def main(argv=None):
         parser.error("threads and batch size must be positive")
     if args.max_samples is not None and args.max_samples < 1:
         parser.error("max-samples must be positive")
-    if args.calibrate and (args.method not in FORMAL or args.candidate_edge_f1_from):
-        parser.error("calibration requires a formal baseline with no reference batch")
+    if args.split == "validation" and args.method != "Ours":
+        parser.error("validation split is for Ours; fitted/calibrated baselines are evaluated on test")
+    if args.calibrate and (args.method not in FORMAL or args.candidate_edge_f1_from
+                           or args.snapshot_updates_only):
+        parser.error("calibration requires a formal baseline and a prediction evaluation")
     def valid(value):
         return math.isfinite(value) and value >= 0 and (args.method == "EAGLE" or value <= 1)
     if args.threshold is not None and not valid(args.threshold):
@@ -414,9 +500,9 @@ def main(argv=None):
     if args.describe:
         try:
             spec = _resolve_args_spec(args)
+            _samples, cohort = _cohort(spec, args)
         except (OSError, ValueError) as error:
             parser.error(str(error))
-        _samples, cohort = _cohort(spec, args)
         print(json.dumps({**spec, **cohort,
                           "status": "ready" if spec["checkpoint"] else "missing_model"}, indent=2))
         return 0
