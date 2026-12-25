@@ -28,6 +28,9 @@ from scripts.training_timeout import TRAINING_TIMEOUT_SECONDS, stop_training_pro
 WINDOWS = {"Email": (105, 128), "LastFM": (158, 192),
            "Wiki-Talk": (343, 416), "Coin": (149, 181)}
 CONFIGS = ((3, 20), (1, 20), (2, 20), (3, 10), (3, 40))
+GRID_SERVERS = {"A": ("Email", "Wiki-Talk"), "B": ("LastFM", "Coin")}
+MISSING_CONFIGS = tuple((m, k_s) for m in range(1, 5) for k_s in (10, 20, 30, 40)
+                        if (m, k_s) not in CONFIGS)
 BUDGET = dict(seed=42, epochs=30, patience=5, batch_size=128,
               learning_rate=0.001, weight_decay=1e-5)
 ENV = dict(os.environ, CUDA_VISIBLE_DEVICES="0", OMP_NUM_THREADS="2", MKL_NUM_THREADS="2",
@@ -67,33 +70,59 @@ def verify_checkpoint(job, path):
         raise ValueError(f"{path}: mismatched split")
 
 
-def plan():
+def preflight_queries(spec, reference_dir):
+    from community.evaluation import select_samples
+    from datasets.baseline_eval import query_set_sha256
+
+    name = spec["dataset"]
+    path = reference_dir / name / "m3_ks20" / "eval-01" / "planned_queries.json"
+    expected = json.loads(path.read_text())
+    samples, _, _ = select_samples(spec["slices_dir"], split="validation")
+    actual = [{"q": int(s["query"]), "k": int(s["k"]), "t": int(s["t"])} for s in samples]
+    if not expected or actual != expected:
+        raise ValueError(f"{name}: local validation query plan differs from {path}")
+    return query_set_sha256(samples), len(samples)
+
+
+def plan(server=None, reference_dir=None):
     from datasets.coreness_prediction_builder import prediction_split_config
     from datasets.dataset_builder import load_time_slice_manifest
 
-    jobs = []
-    for name, targets in WINDOWS.items():
+    names = GRID_SERVERS[server] if server else WINDOWS
+    windows = {name: WINDOWS[name] for name in names}
+    configs = MISSING_CONFIGS if server else CONFIGS
+    jobs, reference_sets = [], {}
+    for name, targets in windows.items():
         spec = evaluator.resolve_spec(name, "Ours")
         slices = spec["slices_dir"]
         manifest = load_time_slice_manifest(slices)
         split = prediction_split_config(len(manifest["slices"]))
         if manifest["dataset"] != name or (split["train_end_t"] + 1, split["fit_end_t"]) != targets:
             raise ValueError(f"{name}: unexpected validation window")
-        for m, k_s in CONFIGS:
+        if server:
+            cohort, count = preflight_queries(spec, reference_dir)
+            reference_sets[name] = cohort
+        for m, k_s in configs:
             job = dict(spec, m=m, k_s=k_s, split_config=split, checkpoint=None,
                        status="queued", train_status="queued", evaluation_status="queued")
-            if (m, k_s) == CONFIGS[0]:
+            if server:
+                job.update(planned_query_set_sha256=cohort, planned_queries=count,
+                           planned_snapshot_updates=targets[1] - targets[0] + 1)
+            elif (m, k_s) == CONFIGS[0]:
                 path = ROOT / "models" / name / "Ours" / "best.pt"
                 verify_checkpoint(job, path)
                 job.update(checkpoint=str(path), train_status="reused",
                            train_wall_s=evaluator.training_time_metrics(
                                dict(job, checkpoint=str(path)))["offline_training_s"])
             jobs.append(job)
-    return {"status": "planned", "created_at": now(), "split": "validation", "device": "cuda:0",
-            "training_budget": BUDGET, "validation_target_windows": WINDOWS,
-            "metrics_protocol": evaluator.METRICS_PROTOCOL, "gpu_sample_interval_s": SAMPLE_INTERVAL_S,
-            "training_timeout_seconds": TRAINING_TIMEOUT_SECONDS,
-            "evaluation_timeout_seconds": EVALUATION_TIMEOUT_SECONDS, "jobs": jobs}
+    state = {"status": "planned", "created_at": now(), "split": "validation", "device": "cuda:0",
+             "training_budget": BUDGET, "validation_target_windows": windows,
+             "metrics_protocol": evaluator.METRICS_PROTOCOL, "gpu_sample_interval_s": SAMPLE_INTERVAL_S,
+             "training_timeout_seconds": TRAINING_TIMEOUT_SECONDS,
+             "evaluation_timeout_seconds": EVALUATION_TIMEOUT_SECONDS, "jobs": jobs}
+    if server:
+        state.update(grid_server=server, reference_query_sets=reference_sets)
+    return state
 
 
 def save(output, state):
@@ -189,6 +218,13 @@ def evaluate(job, directory, cohorts, lock):
     result = _result(job, summary, exceeded=exceeded, timeout_seconds=EVALUATION_TIMEOUT_SECONDS,
                      wall_s=wall_s)
     job["evaluation_summary"] = str(summary)
+    if result["status"] == "timed_out":
+        missing = {k: job[k] for k in ("planned_queries", "planned_snapshot_updates")
+                   if k in job and result.get(k) is None}
+        if missing:
+            result.update(missing)
+            evaluator.summarize_progress(result, directory)
+            evaluator._write_json(summary, result)
     if result["status"] == "running":
         result.update(status=failure_status(log_path), error=f"evaluation exited {code}; see {log_path}",
                       finished_at=now(), wall_s=wall_s)
@@ -198,6 +234,7 @@ def evaluate(job, directory, cohorts, lock):
         cohort = result["planned_query_set_sha256"]
         if ((result["split_target_start_t"], result["split_target_end_t"]) != WINDOWS[job["dataset"]]
                 or result["split"] != "validation"
+                or result["metrics_protocol"] != evaluator.METRICS_PROTOCOL
                 or result["checkpoint"] != job["checkpoint"]
                 or cohorts.setdefault(job["dataset"], cohort) != cohort):
             raise ValueError("validation checkpoint, window, or shared query cohort mismatch")
@@ -214,18 +251,36 @@ def evaluate(job, directory, cohorts, lock):
     return failure_status(log_path), result.get("error", f"evaluation exited {code}; see {log_path}")
 
 
-def run(output, lock):
+def load_state(output, server, reference_dir):
+    status_path = output / "status.json"
+    if not status_path.exists():
+        return plan(server, reference_dir)
+    state = json.loads(status_path.read_text())
+    if state.get("grid_server") != server:
+        raise ValueError(f"{status_path}: output directory belongs to a different sweep")
+    if server:
+        expected = plan(server, reference_dir)
+        keys = ("dataset", "m", "k_s", "slices_dir", "split_config")
+        if ([tuple(j[k] for k in keys) for j in state["jobs"]]
+                != [tuple(j[k] for k in keys) for j in expected["jobs"]]
+                or state["reference_query_sets"] != expected["reference_query_sets"]):
+            raise ValueError(f"{status_path}: existing queue or reference queries do not match")
+    return state
+
+
+def run(output, lock, *, server=None, reference_dir=None):
     import torch
 
     torch.set_num_threads(2)
     if not torch.cuda.is_available():
         raise RuntimeError("the validation sweep requires cuda:0")
-    status_path = output / "status.json"
-    state = json.loads(status_path.read_text()) if status_path.exists() else plan()
+    state = load_state(output, server, reference_dir)
     state.pop("finished_at", None)
     state.update(status="running", driver_pid=os.getpid())
-    cohorts = {job["dataset"]: job["planned_query_set_sha256"] for job in state["jobs"]
-               if "planned_query_set_sha256" in job}
+    cohorts = dict(state.get("reference_query_sets", {}))
+    if not server:
+        cohorts.update((job["dataset"], job["planned_query_set_sha256"]) for job in state["jobs"]
+                       if "planned_query_set_sha256" in job)
     save(output, state)
     try:
         for job in state["jobs"]:
@@ -273,10 +328,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--server", choices=GRID_SERVERS,
+                        help="run only the 22 missing grid configurations assigned to A or B")
+    parser.add_argument("--reference-dir", type=Path,
+                        help="original sweep root containing the assigned datasets' default query plans")
     args = parser.parse_args()
+    if (args.server is None) != (args.reference_dir is None):
+        parser.error("--server and --reference-dir must be used together")
     os.environ.update(ENV)
     if args.dry_run:
-        print(json.dumps(plan(), indent=2))
+        print(json.dumps(plan(args.server, args.reference_dir), indent=2))
         return 0
     if args.output_dir is None:
         parser.error("--output-dir is required unless --dry-run is set")
@@ -289,7 +350,7 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)
     with (output / "driver.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return run(output, lock)
+        return run(output, lock, server=args.server, reference_dir=args.reference_dir)
 
 
 if __name__ == "__main__":
