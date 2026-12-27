@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
 
 from scripts import candidate_edge_f1, evaluate_communities as evaluator
 from scripts import full_graph_edge_f1
+from scripts.cuda_startup import keep_driver
 from scripts.evaluation_timeout import EVALUATION_TIMEOUT_SECONDS, wait_for_evaluation
 
 TERMINAL_RESULTS = ("complete", "no_samples", "timed_out")
@@ -281,6 +282,15 @@ def _result(job, summary_path, *, exceeded, timeout_seconds, wall_s, args=None):
 
 
 def run_batch(args, jobs):
+    pending = [job for job in jobs if job["status"] == "queued"]
+    device = args.device
+    if args.candidate_edge_f1_from and device == "auto":
+        device = next((j["device"] for j in pending if j["device"].startswith("cuda")), "cpu")
+    with keep_driver(device, enabled=bool(pending)):
+        return _run_batch(args, jobs)
+
+
+def _run_batch(args, jobs):
     output = _output_directory(args)
     state = _state(args, jobs)
     state.update(status="running", output_dir=str(output), pid=os.getpid())

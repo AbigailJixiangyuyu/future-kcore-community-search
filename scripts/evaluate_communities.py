@@ -20,9 +20,10 @@ if str(ROOT) not in sys.path:
 
 # Reuse the prepared dataset locations, not inferred or rebuilt time windows.
 from scripts.baseline_training_batch import DATASETS, FORMAL_DATASETS
+from scripts.cuda_startup import initialize_worker
 from datasets.baseline_split import CURRENT_SPLIT
 from methods.baseline_names import FORMAL
-from scripts.evaluation_resources import EvaluationResources, empty_report
+from scripts.evaluation_resources import EvaluationResources, SAMPLE_INTERVAL_S, empty_report
 from scripts.evaluation_timeout import (
     EVALUATION_TIMEOUT_SECONDS, EvaluationInterrupted, EvaluationTimedOut, evaluation_deadline,
 )
@@ -148,6 +149,7 @@ def build_parser():
     parser.add_argument("dataset", choices=tuple(DATASETS))
     parser.add_argument("method", choices=METHODS)
     parser.add_argument("--device", default="auto", help="auto selects cuda:0 when available")
+    parser.add_argument("--queued-gpu-uuid", help="GPU assigned by a queue that handles CUDA retries")
     parser.add_argument("--output-dir", type=Path, help="new/empty result directory")
     parser.add_argument("--checkpoint", type=Path,
                         help="pin an existing checkpoint for this dataset and method")
@@ -163,6 +165,8 @@ def build_parser():
     parser.add_argument("--batch-size", type=int, help="override the method's inference batch size")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--gpu-sample-interval-s", type=float, default=SAMPLE_INTERVAL_S,
+                        help="seconds between per-process GPU memory probes during community evaluation")
     parser.add_argument("--timeout-seconds", type=float, default=EVALUATION_TIMEOUT_SECONDS,
                         help="whole evaluation time limit; default 28800 (8 hours)")
     scope = parser.add_mutually_exclusive_group()
@@ -267,7 +271,8 @@ def summarize_progress(summary, output):
                    snapshot_update_coverage=len(updates) / planned_updates if planned_updates else None,
                    query_set_sha256=query_set_sha256([dict(r, query=r["q"]) for r in records]))
     resource_path = output / "resource_peaks.json"
-    report = json.loads(resource_path.read_text()) if resource_path.is_file() else empty_report()
+    report = (json.loads(resource_path.read_text()) if resource_path.is_file() else
+              empty_report(interval_s=summary.get("gpu_memory", {}).get("sample_interval_s", SAMPLE_INTERVAL_S)))
     peaks = [phase["peak_gpu_memory_mib"] for phase in report["phases"].values()
              if phase["peak_gpu_memory_mib"] is not None]
     report.update(peak_gpu_memory_mib=max(peaks, default=None),
@@ -279,7 +284,7 @@ def summarize_progress(summary, output):
 def run_evaluation(args, *, spec=None):
     output = _output_directory(args)
     summary_path = output / "summary.json"
-    wall_start = time.perf_counter()
+    wall_start = time.perf_counter() - getattr(args, "startup_s", 0)
     from community.evaluation import BATCH_SIZES, TIMING_SCOPE
     from community.snapshot_updates import (
         SNAPSHOT_UPDATE_SCOPE, initialize_history, update_snapshot,
@@ -308,6 +313,7 @@ def run_evaluation(args, *, spec=None):
         "snapshot_file_io_in_update_time": False,
         "inference_batch_size": args.batch_size or BATCH_SIZES[args.method],
         "threads": args.threads, "seed": args.seed,
+        "gpu_memory": empty_report(interval_s=args.gpu_sample_interval_s),
         "cross_query_prediction_cache": True,
         "timeout_seconds": args.timeout_seconds, "timeout_scope": "whole_evaluation_wall_time",
         "truncated": False,
@@ -362,7 +368,8 @@ def run_evaluation(args, *, spec=None):
                 summary["dataset_display_name"], summary["display_name"],
                 len(samples), spec["checkpoint"]), flush=True)
             resources = EvaluationResources(output / "resource_peaks.json",
-                                            cuda=summary["cuda_synchronized"], write_json=_write_json)
+                                            cuda=summary["cuda_synchronized"], write_json=_write_json,
+                                            interval_s=args.gpu_sample_interval_s)
             resources.set_phase("load_and_history")
             load_started = time.perf_counter()
             predictor = build_predictor(spec, device=device, threshold=args.threshold,
@@ -427,9 +434,40 @@ def run_evaluation(args, *, spec=None):
         print("status={} results={}".format(summary["status"], output), flush=True)
 
 
+def _startup_failure(args, reference, device, error):
+    """Publish a terminal summary only after the startup retries are over."""
+    output = _output_directory(args)
+    timed_out = isinstance(error, TimeoutError)
+    if reference is not None:
+        from scripts import candidate_edge_f1
+        summary = candidate_edge_f1.empty_summary(reference)
+    else:
+        summary = dict(dataset=args.dataset, method=args.method, seed=args.seed, split=args.split,
+                       checkpoint=str(args.checkpoint.resolve()) if args.checkpoint else None)
+        if args.full_graph_edge_f1:
+            from scripts import full_graph_edge_f1
+            summary = full_graph_edge_f1.empty_summary(summary, pairs_per_class=args.pairs_per_class)
+        else:
+            summary.update(metrics_protocol=METRICS_PROTOCOL, snapshot_updates_only=args.snapshot_updates_only)
+    summary.update(status="timed_out" if timed_out else "failed", phase="cuda_initialization",
+                   device=device, timeout_seconds=args.timeout_seconds, truncated=timed_out,
+                   finished_at=datetime.now(timezone.utc).isoformat())
+    if timed_out:
+        summary.update(truncation_reason="evaluation_time_limit", timeout_enforced_by="worker")
+    else:
+        summary.update(error=f"{type(error).__name__}: {error}")
+    if reference is None and not args.full_graph_edge_f1:
+        summarize_progress(summary, output)
+    _write_json(output / "summary.json", summary)
+    print("status={} results={}".format(summary["status"], output), flush=True)
+    return 0 if timed_out else 1
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.queued_gpu_uuid is not None and (not args.queued_gpu_uuid or args.device != "cuda:0"):
+        parser.error("queued workers require a GPU UUID and --device cuda:0")
     if args.threads < 1 or (args.batch_size is not None and args.batch_size < 1):
         parser.error("threads and batch size must be positive")
     if args.max_samples is not None and args.max_samples < 1:
@@ -445,6 +483,8 @@ def main(argv=None):
         parser.error("invalid threshold for this model")
     if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:
         parser.error("timeout-seconds must be positive and finite")
+    if not math.isfinite(args.gpu_sample_interval_s) or args.gpu_sample_interval_s <= 0:
+        parser.error("gpu-sample-interval-s must be positive and finite")
     if args.full_graph_edge_f1 and args.method == "Ours":
         parser.error("full-graph-edge-f1 supports link prediction baselines only")
     if args.pairs_per_class is not None and (not args.full_graph_edge_f1 or args.pairs_per_class < 1):
@@ -464,6 +504,22 @@ def main(argv=None):
     threads = reference.get("threads", args.threads) if reference else args.threads
     for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMBA_NUM_THREADS"):
         os.environ[name] = str(threads)
+    if not args.describe and (reference is None or reference["status"] == "queued"):
+        device = reference["device"] if reference and args.device == "auto" else args.device
+        try:
+            queued = args.queued_gpu_uuid is not None
+            args.startup_s = initialize_worker(
+                device, timeout_seconds=args.timeout_seconds, queued=queued,
+                restart=not queued and __name__ == "__main__",
+            ) or 0
+            if queued:
+                import torch
+                actual = str(torch.cuda.get_device_properties(0).uuid).removeprefix("GPU-")
+                if torch.cuda.device_count() != 1 or actual != args.queued_gpu_uuid.removeprefix("GPU-"):
+                    raise RuntimeError(f"CUDA device mismatch: expected {args.queued_gpu_uuid}, got {actual}")
+        except (RuntimeError, UserWarning, TimeoutError, AssertionError) as error:
+            traceback.print_exc()
+            return _startup_failure(args, reference, device, error)
     if reference is not None:
         if args.describe:
             report = candidate_edge_f1.empty_summary(reference)
@@ -476,7 +532,8 @@ def main(argv=None):
             print(json.dumps(report, indent=2))
             return 0
         return candidate_edge_f1.run(reference, _output_directory(args), device=args.device,
-                                     timeout_seconds=args.timeout_seconds, write_json=_write_json)
+                                     timeout_seconds=args.timeout_seconds, write_json=_write_json,
+                                     startup_s=getattr(args, "startup_s", 0))
     if args.full_graph_edge_f1:
         from scripts import full_graph_edge_f1
 

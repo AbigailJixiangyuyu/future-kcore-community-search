@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
 from scripts import evaluate_communities as evaluator, full_graph_edge_f1
 from scripts.baseline_calibration import calibration_matches_result, calibration_path
 from scripts.evaluate_communities_batch import _run_evaluation
+from scripts.cuda_startup import keep_driver
 from scripts.evaluation_timeout import FINALIZE_GRACE_SECONDS
 from methods.baseline_names import FORMAL
 
@@ -397,7 +398,9 @@ def main(argv=None):
     print("Results: {}".format(output), flush=True)
     previous = signal.signal(signal.SIGTERM, _interrupt)
     try:
-        return _run(output, state)
+        pending = any(job[stage]["status"] == "pending" for job in jobs for stage in STAGES)
+        with keep_driver(args.device, enabled=pending):
+            return _run(output, state)
     finally:
         signal.signal(signal.SIGTERM, previous)
 

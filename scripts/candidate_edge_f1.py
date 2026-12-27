@@ -128,8 +128,8 @@ def empty_summary(job):
     return summary
 
 
-def run(job, output, *, device, timeout_seconds, write_json):
-    wall_start = time.perf_counter()
+def run(job, output, *, device, timeout_seconds, write_json, startup_s=0):
+    wall_start = time.perf_counter() - startup_s
     summary_path = output / "summary.json"
     summary = empty_summary(job)
     summary.update(created_at=datetime.now(timezone.utc).isoformat(),

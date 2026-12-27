@@ -157,7 +157,7 @@ def empty_summary(spec, *, pairs_per_class=None):
 
 
 def run(spec, args, output, *, write_json):
-    wall_start = time.perf_counter()
+    wall_start = time.perf_counter() - getattr(args, "startup_s", 0)
     summary_path = output / "summary.json"
     pairs_per_class = args.pairs_per_class
     metric = "sampled_full_graph_edge_f1" if pairs_per_class is not None else "full_graph_edge_f1"

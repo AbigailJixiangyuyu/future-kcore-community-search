@@ -2,6 +2,7 @@
 """Run selected snapshot baseline trainings sequentially on one GPU."""
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import fcntl
 import json
@@ -22,6 +23,7 @@ if str(ROOT) not in sys.path:
 from datasets.baseline_split import CURRENT_SPLIT, training_boundaries
 from datasets.dataset_names import FORMAL_WINDOWS
 from methods.baseline_names import AUTHOR_MODELS, FORMAL
+from scripts.cuda_startup import initialize_worker, keep_driver, training_command
 from scripts.training_timeout import TRAINING_TIMEOUT_SECONDS, wait_for_training
 
 DATASETS = {name: (name, window) for name, window in FORMAL_WINDOWS.items()}
@@ -50,8 +52,9 @@ def _update(path, **fields):
 
 
 def _run(command, cwd, *, env=None):
-    print("command:", json.dumps(list(map(str, command))), flush=True)
-    subprocess.run(list(map(str, command)), cwd=str(cwd), env=env, check=True)
+    command = training_command(command)
+    print("command:", json.dumps(command), flush=True)
+    subprocess.run(command, cwd=str(cwd), env=env, check=True)
 
 
 def _train(job, job_path):
@@ -62,9 +65,10 @@ def _train(job, job_path):
     batch = Path(job["batch_dir"])
     output = batch / "artifacts" / method / dataset
     output.parent.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES="0", OMP_NUM_THREADS="2", MKL_NUM_THREADS="2",
+    env = dict(os.environ, OMP_NUM_THREADS="2", MKL_NUM_THREADS="2",
                NUMBA_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2",
                PYTHONUNBUFFERED="1")
+    env.setdefault("CUDA_VISIBLE_DEVICES", "0")
 
     epochs = 1 if job.get("smoke") else 50
     if method == "EAGLE":
@@ -126,12 +130,16 @@ def worker(job_path):
 
 def run_batch(batch):
     batch = Path(batch).resolve()
-    with (batch / "supervisor.lock").open("a") as lock:
+    env = os.environ.copy()
+    env.setdefault("CUDA_VISIBLE_DEVICES", "0")
+    with (batch / "supervisor.lock").open("a") as lock, ExitStack() as stack:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         manifest_path = batch / "manifest.json"
         manifest = json.loads(manifest_path.read_text())
         if manifest["status"] != "scheduled":
             raise RuntimeError("batch already started: {}".format(batch))
+        pending = any(json.loads(Path(p).read_text())["status"] == "scheduled" for p in manifest["jobs"])
+        stack.enter_context(keep_driver(env=env, enabled=pending))
         manifest = _update(manifest_path, status="running", supervisor_pid=os.getpid())
         for path in manifest["jobs"]:
             job = json.loads(Path(path).read_text())
@@ -179,10 +187,8 @@ def _select(requested, available, label):
 def launch(dataset_names=None, method_names=None, *, start=True, jobs=None, smoke=False):
     from datasets.baseline_eval import load_test_samples
     from datasets.dataset_builder import load_time_slice_manifest
-    import torch
-
-    if not torch.cuda.is_available():
-        raise RuntimeError("cuda:0 is required for all training jobs")
+    if start:
+        initialize_worker("cuda:0", restart=__name__ == "__main__")
 
     dataset_names = _select(dataset_names, FORMAL_DATASETS, "dataset")
     method_names = _select(METHODS if method_names is None else method_names,
@@ -275,6 +281,7 @@ def main():
     sub.add_parser("status").add_argument("batch")
     args = parser.parse_args()
     if args.command == "launch":
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
         if args.job:
             pairs = []
             for value in args.job:

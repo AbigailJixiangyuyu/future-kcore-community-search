@@ -1,6 +1,7 @@
 """Sample process memory without charging the probe to query or update timers."""
 
 import csv
+import math
 import os
 import shutil
 import subprocess
@@ -12,10 +13,10 @@ SAMPLE_INTERVAL_S = 30
 PHASES = ("load_and_history", "updates_and_queries")
 
 
-def empty_report(phases=PHASES):
+def empty_report(phases=PHASES, *, interval_s=SAMPLE_INTERVAL_S):
     return {
         "gpu_source": None,
-        "sample_interval_s": SAMPLE_INTERVAL_S,
+        "sample_interval_s": interval_s,
         "phases": {phase: {"peak_gpu_memory_mib": None, "samples": 0} for phase in phases},
     }
 
@@ -35,11 +36,14 @@ def _gpu_memory_mib(executable, pid):
 
 
 class EvaluationResources:
-    def __init__(self, path, *, cuda, write_json, pid=None, phases=PHASES):
+    def __init__(self, path, *, cuda, write_json, pid=None, phases=PHASES,
+                 interval_s=SAMPLE_INTERVAL_S):
+        if not math.isfinite(interval_s) or interval_s <= 0:
+            raise ValueError("GPU sample interval must be positive and finite")
         self.path = path
         self.write_json = write_json
         self.executable = shutil.which("nvidia-smi") if cuda else None
-        self.report = empty_report(phases)
+        self.report = empty_report(phases, interval_s=interval_s)
         self.report["pid"] = os.getpid() if pid is None else pid
         if self.executable:
             self.report["gpu_source"] = "nvidia_smi_compute_process_used_gpu_memory"
@@ -56,12 +60,17 @@ class EvaluationResources:
             self.phase = phase
 
     def _poll(self):
-        next_poll = time.monotonic() + SAMPLE_INTERVAL_S
+        interval = self.report["sample_interval_s"]
+        next_poll = time.monotonic() + interval
         while not self.event.wait(max(0, next_poll - time.monotonic())):
-            next_poll += SAMPLE_INTERVAL_S
             with self.lock:
                 phase = self.phase
             used = _gpu_memory_mib(self.executable, self.report["pid"])
+            next_poll += interval
+            # Avoid a burst of catch-up probes after a slow nvidia-smi call.
+            now = time.monotonic()
+            if next_poll <= now:
+                next_poll = now + interval
             with self.lock:
                 if phase is None or phase != self.phase or used is None:
                     continue

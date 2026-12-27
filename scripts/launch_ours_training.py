@@ -2,6 +2,7 @@
 """Launch selected Ours trainings sequentially on cuda:0."""
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import fcntl
 import json
@@ -20,6 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from datasets.dataset_names import FORMAL_WINDOWS
+from scripts.cuda_startup import initialize_worker, keep_driver, training_command
 from scripts.training_timeout import TRAINING_TIMEOUT_SECONDS, wait_for_training
 
 DATASETS = {name: f"data/{name}/time_slices/{window}" for name, window in FORMAL_WINDOWS.items()}
@@ -72,10 +74,8 @@ def _validate(name, slices_dir, output, snapshot_count):
 def launch(datasets=None, *, start=True):
     from datasets.coreness_prediction_builder import prediction_split_config
     from datasets.dataset_builder import load_time_slice_manifest
-    import torch
-
-    if not torch.cuda.is_available():
-        raise RuntimeError("cuda:0 is required for Ours training")
+    if start:
+        initialize_worker("cuda:0", restart=__name__ == "__main__")
     if shutil.disk_usage(ROOT).free < MIN_FREE_BYTES:
         raise RuntimeError("less than 4 GiB free; refusing to launch")
 
@@ -117,17 +117,19 @@ def launch(datasets=None, *, start=True):
 
 def run(run_dir):
     run_dir = Path(run_dir).resolve()
-    with (run_dir / "driver.lock").open("a") as lock:
+    env = dict(os.environ, OMP_NUM_THREADS="2", MKL_NUM_THREADS="2",
+               OPENBLAS_NUM_THREADS="2", NUMBA_NUM_THREADS="2", PYTHONUNBUFFERED="1")
+    env.setdefault("CUDA_VISIBLE_DEVICES", "0")
+    with (run_dir / "driver.lock").open("a") as lock, ExitStack() as stack:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = json.loads((run_dir / "status.json").read_text())
         if state["status"] != "scheduled":
             raise RuntimeError("run already started: {}".format(run_dir))
+        pending = any(job["status"] == "queued" for job in state["jobs"].values())
+        stack.enter_context(keep_driver(env=env, enabled=pending))
         state.update(status="running", driver_pid=os.getpid(), started_at=_now())
         _save(run_dir, state)
 
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES="0", OMP_NUM_THREADS="2",
-                   MKL_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2",
-                   NUMBA_NUM_THREADS="2", PYTHONUNBUFFERED="1")
         for name in state["order"]:
             job = state["jobs"][name]
             if job["status"] != "queued":
@@ -135,11 +137,11 @@ def run(run_dir):
             slices = Path(job["slices_dir"])
             output = run_dir / (name + ".pt")
             log_path = run_dir / (name + ".log")
-            command = [
+            command = training_command([
                 sys.executable, "-u", "-m", "training.ours", str(slices),
                 "--output", str(output), "--device", "cuda:0",
                 "--train-ratio", "0.7", "--val-ratio", "0.15",
-            ]
+            ])
             started = datetime.now(timezone.utc)
             job.update(command=command, log=str(log_path), started_at=started.isoformat(),
                        timeout_seconds=TRAINING_TIMEOUT_SECONDS,
@@ -202,6 +204,7 @@ def main():
         subparsers.add_parser(action).add_argument("run_dir", type=Path)
     args = parser.parse_args()
     if args.command == "launch":
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
         if len(set(args.datasets)) != len(args.datasets):
             parser.error("dataset selection must not contain duplicates")
         launch(args.datasets)

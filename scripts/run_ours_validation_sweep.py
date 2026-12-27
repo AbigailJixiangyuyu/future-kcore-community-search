@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts import evaluate_communities as evaluator
+from scripts.cuda_startup import keep_driver, training_command
 from scripts.evaluate_communities_batch import _result
 from scripts.evaluation_resources import EvaluationResources, SAMPLE_INTERVAL_S
 from scripts.evaluation_timeout import EVALUATION_TIMEOUT_SECONDS, wait_for_evaluation
@@ -33,8 +34,9 @@ MISSING_CONFIGS = tuple((m, k_s) for m in range(1, 5) for k_s in (10, 20, 30, 40
                         if (m, k_s) not in CONFIGS)
 BUDGET = dict(seed=42, epochs=30, patience=5, batch_size=128,
               learning_rate=0.001, weight_decay=1e-5)
-ENV = dict(os.environ, CUDA_VISIBLE_DEVICES="0", OMP_NUM_THREADS="2", MKL_NUM_THREADS="2",
+ENV = dict(os.environ, OMP_NUM_THREADS="2", MKL_NUM_THREADS="2",
            OPENBLAS_NUM_THREADS="2", NUMBA_NUM_THREADS="2", PYTHONUNBUFFERED="1")
+ENV.setdefault("CUDA_VISIBLE_DEVICES", "0")
 FIELDS = (
     "dataset", "m", "k_s", "status", "train_status", "train_wall_s",
     "training_peak_gpu_memory_mib", "checkpoint", "evaluation_status",
@@ -174,7 +176,7 @@ def train(job, directory, lock):
     process = None
     try:
         with log_path.open("wb") as log:
-            process = worker(command, log, lock)
+            process = worker(training_command(command), log, lock)
             resources = EvaluationResources(directory / "resource_peaks.json", cuda=True,
                                              write_json=evaluator._write_json, pid=process.pid,
                                              phases=("training",))
@@ -272,9 +274,13 @@ def run(output, lock, *, server=None, reference_dir=None):
     import torch
 
     torch.set_num_threads(2)
-    if not torch.cuda.is_available():
-        raise RuntimeError("the validation sweep requires cuda:0")
     state = load_state(output, server, reference_dir)
+    pending = any(job["status"] in ("queued", "running") for job in state["jobs"])
+    with keep_driver(env=ENV, enabled=pending):
+        return _run_jobs(output, lock, server, state)
+
+
+def _run_jobs(output, lock, server, state):
     state.pop("finished_at", None)
     state.update(status="running", driver_pid=os.getpid())
     cohorts = dict(state.get("reference_query_sets", {}))
