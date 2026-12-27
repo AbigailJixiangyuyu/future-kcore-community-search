@@ -16,8 +16,8 @@ layout except for the TGN, Zebra and DyGFormer import adjustments described belo
 | EAGLE | EAGLE Time and `tppr_node_finder` | `paper_hybrid`: Eq. (11) in snapshot units, no global recency normalization |
 | TFWave | `TFWaveFormer/models/{TFWaveFormer,modules}.py` and `snapshot_inference.py` | Snapshot training and inference |
 
-Zebra: `LuckyLYM/Zebra` (`da10931` with local changes, restored from
-`archive/legacy_baselines/third_party/Zebra`). Uses Numba, pandas and scikit-learn.
+Zebra is based on `LuckyLYM/Zebra` at `da10931` with local changes.
+It uses Numba, pandas and scikit-learn.
 The adapter saves learned weights only and reconstructs memory from observed events.
 
 TGAT: `StatsDLMathsRecomSys/Inductive-representation-learning-on-temporal-graphs`

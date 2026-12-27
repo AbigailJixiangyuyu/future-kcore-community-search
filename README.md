@@ -353,6 +353,5 @@ older-protocol jobs start fresh in the new batch. Original results stay intact.
 The query scope, threshold, and seed must match the previous batch. Compatible
 completed evaluations are retained even if they exceeded the new time limit.
 
-Retired baseline sources are stored separately in
-[the archive](archive/legacy_baselines/README.md). They are not selectable
-from the training or evaluation commands.
+Retired baseline sources are kept in local archives and excluded from Git.
+The training and evaluation commands use only the active baselines.

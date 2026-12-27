@@ -46,11 +46,9 @@ wandb/
 
 run_logs/
 
-# Retired experiments/specifications and the historical HCU baseline
-/archive/*
-!/archive/legacy_baselines/
-/archive/legacy_baselines/tests/
-/archive/legacy_baselines/methods/hcu.py
+# Local archives, including retired baselines and experiment artifacts
+archive/
+archieve/
 
 # Generated files under vendored baseline sources
 /third_party/*/data/
