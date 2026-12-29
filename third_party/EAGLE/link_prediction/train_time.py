@@ -274,18 +274,15 @@ def process_data(mode, finder, data, bs, num_neg=1, filepath=None):
         delta_times, n_neighbors, total_edges = finder.get_clean_delta_times(
             source_nodes, timestamps, args.topk, args.topk_sample_flag
         )
-        delta_times = delta_times[:total_edges]
-        delta_times = torch.from_numpy(delta_times).to(device).unsqueeze(-1)
+        # Keep only populated entries, without retaining the padded NumPy buffer.
+        delta_times = torch.from_numpy(delta_times[:total_edges].copy()).unsqueeze(-1)
 
         all_inds = []
         for i, n_ngh in enumerate(n_neighbors):
             all_inds.extend([(args.topk * i + j) for j in range(n_ngh)])
 
-        all_inds = torch.tensor(all_inds, dtype=torch.long, device=device)
+        all_inds = torch.tensor(all_inds, dtype=torch.long, device="cpu")
         batch_size = len(n_neighbors)
-
-        delta_times = move_to_cpu(delta_times)
-        all_inds = move_to_cpu(all_inds)
 
         delta_times_list.append(delta_times)
         all_inds_list.append(all_inds)
@@ -302,25 +299,12 @@ def process_data(mode, finder, data, bs, num_neg=1, filepath=None):
 
 
 def process_time_data(mode, finder, data, batch_size, num_neg=1, filepath=None):
+    # Both newly built and deserialized caches stay on the host across epochs.
     if filepath and os.path.exists(filepath):
         print(f"Loading cached {mode} data from {filepath}.")
         with open(filepath, "rb") as f:
-            num_batch, delta_times_list, all_inds_list, batch_size_list = pickle.load(f)
-
-        all_inds_list = [tensor.to(device) for tensor in all_inds_list]
-        delta_times_list = [tensor.to(device) for tensor in delta_times_list]
-
-        return num_batch, delta_times_list, all_inds_list, batch_size_list
-
-    else:
-        num_batch, delta_times_list, all_inds_list, batch_size_list = process_data(
-            mode, finder, data, batch_size, num_neg, filepath
-        )
-
-        all_inds_list = [tensor.to(device) for tensor in all_inds_list]
-        delta_times_list = [tensor.to(device) for tensor in delta_times_list]
-
-        return num_batch, delta_times_list, all_inds_list, batch_size_list
+            return pickle.load(f)
+    return process_data(mode, finder, data, batch_size, num_neg, filepath)
 
 
 def run(
@@ -366,8 +350,8 @@ def run(
             neg_score = torch.zeros(num_neg_sc, 1)
         else:
             pos_score, neg_score = model(
-                delta_times_list[batch_idx],
-                all_inds_list[batch_idx],
+                delta_times_list[batch_idx].to(device, non_blocking=True),
+                all_inds_list[batch_idx].to(device, non_blocking=True),
                 batch_size_list[batch_idx],
                 num_neg,
             )
@@ -486,6 +470,12 @@ t_val = 0.0
 f = f"log_learn_time/{DATA}/{filename}"
 val_time_score_filepath = f"time_score_cache/{DATA}/val_{filename}"
 test_time_score_filepath = f"time_score_cache/{DATA}/test_{filename}"
+policy = None
+if os.environ.get("KCORE_SUPPLEMENT_PROGRESS"):
+    from training.baselines.stopping import Stopping
+    policy = Stopping.configured("ap", args.patience)
+    best_checkpoint_path = best_model_path
+
 for epoch in range(args.num_epochs):
     num_epo += 1
 
@@ -520,31 +510,33 @@ for epoch in range(args.num_epochs):
         )
         t_val += t_val_epo
 
-        last_best_epoch = early_stopper.best_epoch
-        if early_stopper.early_stop_check(val_ap):
-            model_parameters = torch.load(best_checkpoint_path, map_location=device)
-            model.load_state_dict(model_parameters)
-            print("\nLoading the best model.")
-            model.eval()
-            break
+        if policy:
+            improved = policy.update(val_ap)
+            early_stopper.best_epoch = policy.best_epoch - 1
         else:
-            if epoch == early_stopper.best_epoch:
-                torch.save((model.state_dict()), best_checkpoint_path)
-                print("Saving the best model.")
-                val_time_score = val_all_pos_score, val_all_neg_score
-                val_time_score = move_to_cpu(val_time_score)
-                os.makedirs(os.path.dirname(val_time_score_filepath), exist_ok=True)
-                with open(val_time_score_filepath, "wb") as vf:
-                    pickle.dump(val_time_score, vf)
-                print(f"Val time score has been saved at {val_time_score_filepath}")
+            if early_stopper.early_stop_check(val_ap):
+                break
+            improved = epoch == early_stopper.best_epoch
+        if improved:
+            pending = best_checkpoint_path + ".tmp"
+            torch.save(model.state_dict(), pending)
+            os.replace(pending, best_checkpoint_path)
+            print("Saving the best model.")
+        if policy and policy.finish_epoch():
+            break
+        if improved:
+            val_time_score = move_to_cpu((val_all_pos_score, val_all_neg_score))
+            os.makedirs(os.path.dirname(val_time_score_filepath), exist_ok=True)
+            with open(val_time_score_filepath, "wb") as vf:
+                pickle.dump(val_time_score, vf)
+            print(f"Val time score has been saved at {val_time_score_filepath}")
 
 
 # Epoch exhaustion must use the same best weights as early stopping.
 model.load_state_dict(torch.load(best_checkpoint_path, map_location=device))
 model.eval()
-if os.path.exists(best_model_path):
-    os.remove(best_model_path)
-os.rename(best_checkpoint_path, best_model_path)
+if best_checkpoint_path != best_model_path:
+    os.replace(best_checkpoint_path, best_model_path)
 
 if args.train_only:
     print(

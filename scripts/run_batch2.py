@@ -15,6 +15,7 @@ from scripts import evaluate_communities as single, evaluate_communities_batch a
 from scripts.baseline_calibration import file_hash
 from scripts.cuda_startup import INIT_FAILED, RETRY_DELAYS, keep_driver
 from scripts.evaluation_timeout import EVALUATION_TIMEOUT_SECONDS as BUDGET, FINALIZE_GRACE_SECONDS
+from methods.edge_generation import DEFAULT_EDGE_STRATEGY, EDGE_STRATEGIES
 
 ROOT = single.ROOT
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -24,7 +25,7 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def plan(output, slots, stack_source=None, memory_source=None):
+def plan(output, slots, stack_source=None, memory_source=None, *, edge_strategy=None):
     args = batch.build_parser().parse_args([])
     if memory_source is not None:
         from scripts import memory_supplement
@@ -33,12 +34,19 @@ def plan(output, slots, stack_source=None, memory_source=None):
         args.methods = list(dict.fromkeys(j["method"] for j in jobs))
     elif stack_source is None:
         jobs = reports.make_plan()
+        for job in jobs:
+            if job["method"] == "Ours":
+                job["edge_strategy"] = edge_strategy or DEFAULT_EDGE_STRATEGY
     else:
         from scripts import stack_supplement
         slots = 1
         args.datasets, args.methods = ["Stack"], ["Ours"]
         args.timeout_seconds = stack_supplement.BUDGET
         jobs = [stack_supplement.plan_job(stack_source, args)]
+    strategies = {j["edge_strategy"] for j in jobs if j["method"] == "Ours"}
+    if len(strategies) > 1:
+        raise ValueError("batch contains different Ours edge strategies")
+    args.edge_strategy = next(iter(strategies), None)
     for position, j in enumerate(sorted(jobs, key=pool.priority)):
         j.update(position=position, **pool.resources(j))
         if output is not None:
@@ -58,10 +66,14 @@ def plan(output, slots, stack_source=None, memory_source=None):
 
 def command_for(job, uuid, remaining):
     args = batch.build_parser().parse_args([])
+    args.split = job["split"]
     if job.get("start_t") != job.get("split_input_start_t"):
         args.start_t = job.get("start_t")
     args.timeout_seconds = remaining
     cmd = batch.evaluation_command(args, job, Path(job["summary"]).parent)
+    for name in ("t_ppr_alpha", "t_ppr_beta"):
+        if name in job:
+            cmd += ["--" + name.replace("_", "-"), str(job[name])]
     if "gpu_sample_interval_s" in job:
         cmd += ["--gpu-sample-interval-s", str(job["gpu_sample_interval_s"])]
     return cmd + ["--queued-gpu-uuid", uuid]
@@ -140,6 +152,8 @@ def finalize(job, code, *, exceeded=False, error=None):
                     "planned_queries", "planned_snapshot_updates", "planned_query_set_sha256"):
             result.setdefault(key, job[key])
         result.setdefault("metrics_protocol", single.METRICS_PROTOCOL)
+        if job["method"] == "Ours":
+            result.setdefault("edge_strategy", job.get("edge_strategy", DEFAULT_EDGE_STRATEGY))
         result.setdefault("finished_at", job["finished_at"])
         result.update(status=status, timeout_seconds=job.get("timeout_seconds", BUDGET),
                       supervisor_wall_s=job["wall_s"])
@@ -152,6 +166,9 @@ def finalize(job, code, *, exceeded=False, error=None):
 
 
 class Scheduler:
+    export_progress = staticmethod(reports.export_progress)
+    export_final = staticmethod(reports.export_common)
+
     def __init__(self, output, state):
         self.output, self.state = output, state
         self.jobs = state["jobs"]
@@ -173,6 +190,8 @@ class Scheduler:
         event = dict(time=now(), dataset=job["dataset"], method=job["method"], gpu=gpu,
                      status=job["status"], pid=job.get("pid"), same_gpu_pids=colocated,
                      attempt=len(job["attempts"]))
+        if "config_id" in job:
+            event["config_id"] = job["config_id"]
         if job["status"] == "retry_wait":
             event["cuda_retry_delay_s"] = job["attempts"][-1]["retry_delay_s"]
         if job.get("error"):
@@ -180,7 +199,7 @@ class Scheduler:
         self.state["events"].append(event)
         print(json.dumps(event), flush=True)
         self.save()
-        reports.export_progress(self.output, self.jobs)
+        self.export_progress(self.output, self.jobs)
 
     def start(self, job, gpu, uuid):
         # Refuse changes even if a new calibration would pass the evaluator's own binding.
@@ -308,7 +327,7 @@ class Scheduler:
                 self.next_poll = 0
         if time.monotonic() < self.next_poll or pool.current_phase(self.jobs) is None:
             return
-        self.next_poll = time.monotonic() + pool.POLL_S
+        self.next_poll = time.monotonic() + self.state.get("poll_seconds", pool.POLL_S)
         view = pool.monitor(self.running())
         view["time"] = now()
         blocked = (view.get("error"), view.get("missing_gpus"),
@@ -328,13 +347,13 @@ class Scheduler:
         self.state.update(status="running", pid=os.getpid())
         (self.output / "pid").write_text(f"{os.getpid()}\n")
         self.recover()
-        reports.export_progress(self.output, self.jobs)
+        self.export_progress(self.output, self.jobs)
         with keep_driver(enabled=pool.current_phase(self.jobs) is not None):
             while pool.current_phase(self.jobs) is not None:
                 self.tick()
                 if pool.current_phase(self.jobs) is not None:
                     time.sleep(.5)
-        reports.export_common(self.output, self.jobs)
+        self.export_final(self.output, self.jobs)
         counts = self.state["counts"]
         status = ("finished_with_failures" if counts.get("failed") else
                   "finished_with_time_limits" if counts.get("timed_out") else "complete")
@@ -356,12 +375,16 @@ def main():
     source.add_argument("--memory-supplement-from", type=Path, metavar="MERGED_DIR",
                         help="repeat completed evaluations missing a process GPU memory peak")
     parser.add_argument("--slots-per-gpu", type=int, choices=(1, 2, 3), default=3)
+    parser.add_argument("--edge-strategy", choices=EDGE_STRATEGIES,
+                        help="Ours edge generator for new runs (default: legacy)")
     args = parser.parse_args()
+    if args.edge_strategy and (args.resume or args.stack_supplement_from or args.memory_supplement_from):
+        parser.error("resumes and supplements inherit the original edge strategy")
     if args.resume and (args.stack_supplement_from or args.memory_supplement_from):
         parser.error("--resume reads the source from the saved run")
     if args.dry_run:
         print(json.dumps(plan(None, args.slots_per_gpu, args.stack_supplement_from,
-                              args.memory_supplement_from), indent=2))
+                              args.memory_supplement_from, edge_strategy=args.edge_strategy), indent=2))
         return 0
     output = (args.resume or args.output_dir).resolve()
     (ROOT / "outputs").mkdir(exist_ok=True)
@@ -381,7 +404,8 @@ def main():
             if any(p.name != "nohup.log" for p in output.iterdir()):
                 raise FileExistsError("use a new output directory or --resume")
             print(f"{now()} checking Batch 2 inputs in {ROOT} output={output}", flush=True)
-            state = plan(output, args.slots_per_gpu, args.stack_supplement_from, args.memory_supplement_from)
+            state = plan(output, args.slots_per_gpu, args.stack_supplement_from,
+                         args.memory_supplement_from, edge_strategy=args.edge_strategy)
             (output / "logs").mkdir()
         print(f"{now()} planned {state['phases']}", flush=True)
         code = Scheduler(output, state).run()

@@ -16,6 +16,7 @@ from third_party.Zebra.evaluation.evaluation import eval_edge_prediction
 from third_party.Zebra.inference import DEFAULT_MODEL_CONFIG, build_model
 from third_party.Zebra.utils.preprocess_time_slices import build_zebra_dataset
 from third_party.Zebra.utils.util import EarlyStopMonitor, RandEdgeSampler
+from training.baselines.stopping import Stopping
 
 
 def interactions(frame):
@@ -42,12 +43,13 @@ def train(slices, dataset, output, epochs=50, device="cuda:0"):
     criterion = torch.nn.BCELoss()
     sampler = RandEdgeSampler(training.sources, training.destinations)
     val_sampler = RandEdgeSampler(frame.u.values[:fit_stop], frame.i.values[:fit_stop], seed=0)
+    policy = Stopping.configured("ap", 5)
     stopper = EarlyStopMonitor(max_round=5)
     batch_size = 200
     checkpoint = output / "best.pt"
     info = dict(method="Zebra", dataset=dataset, snapshot_count=n, split_rule=CURRENT_SPLIT,
                 train_end_t=train_end, fit_end_t=fit_end, first_test_target_t=fit_end + 1,
-                seed=0, batch_size=batch_size, epochs=epochs, patience=5, lr=1e-4,
+                seed=0, batch_size=batch_size, epochs=epochs, patience=policy.patience, lr=1e-4,
                 config=DEFAULT_MODEL_CONFIG, manifest_sha256=file_hash(slices / "metadata.json"))
     print(json.dumps(info), flush=True)
     for epoch in range(epochs):
@@ -75,15 +77,26 @@ def train(slices, dataset, output, epochs=50, device="cuda:0"):
         if not np.isfinite([ap, auc]).all():
             raise ValueError("non-finite Zebra validation metrics")
         print(f"Zebra epoch={epoch+1} val_ap={ap:.7f} val_auc={auc:.7f}", flush=True)
-        if stopper.early_stop_check(ap):
-            break
-        if epoch == stopper.best_epoch:
+        if policy.progress:
+            improved = policy.update(ap)
+            best_epoch = policy.best_epoch
+        else:
+            stop = stopper.early_stop_check(ap)
+            best_epoch = stopper.best_epoch + 1
+            improved = epoch + 1 == best_epoch
+        if improved:
             pending = output / "pending.pt"
             torch.save(dict(info, epoch=epoch + 1, val_ap=float(ap), weights=model.state_dict()),
                        pending)
             pending.replace(checkpoint)
-    sidecar = dict(info, best_epoch=stopper.best_epoch + 1, completed_epochs=epoch + 1)
-    (output / "best.pt.split.json").write_text(json.dumps(sidecar, indent=2) + "\n")
+        sidecar = dict(info, best_epoch=best_epoch, completed_epochs=epoch + 1)
+        pending_info = output / "pending.json"
+        pending_info.write_text(json.dumps(sidecar, indent=2) + "\n")
+        pending_info.replace(output / "best.pt.split.json")
+        if policy.progress:
+            stop = policy.finish_epoch()
+        if stop:
+            break
     return checkpoint
 
 

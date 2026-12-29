@@ -14,6 +14,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 import torch
 import torch.nn.functional as F
 
+from training.baselines.stopping import Stopping
 from methods.tfwave import DEFAULT_ROOT, load_runtime, load_snapshot_edges
 from datasets.baseline_split import CURRENT_SPLIT, training_boundaries
 from datasets.dataset_builder import load_time_slice_manifest
@@ -150,16 +151,15 @@ def train(snapshots, runtime, config, output_dir, *,
         torch.manual_seed(seed)
         model = runtime.build_model(config, runtime.SnapshotHistory(config.max_input_sequence_length), device)
         optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
-        best_ap, stale = -1., 0
+        stopper = Stopping.configured("ap", patience)
         for epoch in range(epochs):
             metrics = run_epoch(
                 runtime, model, snapshots, config, train_end, val_end,
                 device=device, batch_size=batch_size, seed=seed + epoch,
                 optimizer=optimizer, max_edges=max_edges,
             )
-            improved = metrics["val"]["ap"] > best_ap
+            improved = stopper.update(metrics["val"]["ap"])
             if improved:
-                best_ap, stale = metrics["val"]["ap"], 0
                 checkpoint = dict(
                     protocol=runtime.PROTOCOL_VERSION, config=asdict(config), fit_end_t=val_end,
                     epoch=epoch, val_metrics=metrics["val"],
@@ -167,16 +167,14 @@ def train(snapshots, runtime, config, output_dir, *,
                     training=metadata.copy(),
                 )
                 _save_checkpoint(output_dir / "best.pt", checkpoint)
-                metadata.update(best_epoch=epoch, best_val_ap=best_ap)
-            else:
-                stale += 1
+                metadata.update(best_epoch=epoch, best_val_ap=stopper.best)
             record = dict(epoch=epoch, improved=improved, **metrics)
             with (output_dir / "epochs.jsonl").open("a") as handle:
                 handle.write(json.dumps(record, allow_nan=False) + "\n")
             print(json.dumps(record, allow_nan=False), flush=True)
             metadata.update(completed_epochs=epoch + 1)
             _atomic_json(output_dir / "run.json", metadata)
-            if stale >= patience:
+            if stopper.finish_epoch():
                 break
         metadata.update(status="completed", checkpoint=str((output_dir / "best.pt").resolve()))
         _atomic_json(output_dir / "run.json", metadata)

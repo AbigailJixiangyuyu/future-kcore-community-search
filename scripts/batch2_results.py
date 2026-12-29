@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 import csv
 import json
+import math
 from pathlib import Path
 
 from scripts import baseline_calibration as calibration
@@ -29,10 +30,12 @@ def make_plan(*, only=None):
     import torch
     from community.evaluation import BATCH_SIZES
 
-    with (single.ROOT / "models/index.csv").open(encoding="utf-8-sig") as stream:
-        records = [r for r in csv.DictReader(stream) if r["status"] == "complete"]
-    catalog = {(r["dataset"], r["method"]): r for r in records}
     expected = {(d, m) for d, (_, _, methods) in EXPECTED.items() for m in methods.split()}
+    # Later baseline supplements are outside this frozen comparison cohort.
+    with (single.ROOT / "models/index.csv").open(encoding="utf-8-sig") as stream:
+        records = [r for r in csv.DictReader(stream) if r["status"] == "complete"
+                   and (r["dataset"], r["method"]) in expected]
+    catalog = {(r["dataset"], r["method"]): r for r in records}
     if len(records) != len(expected) or catalog.keys() != expected:
         raise ValueError("catalog does not match the frozen 33-task roster")
     if only is not None and (not only or not set(only) <= expected):
@@ -105,6 +108,13 @@ def validate_result(job, result):
     fields = ("dataset", "method", "checkpoint", "split", "start_t", "snapshot_update_end_t",
               "planned_queries", "planned_snapshot_updates", "planned_query_set_sha256",
               "inference_batch_size")
+    if "t_ppr_beta" in job:
+        fields += ("m", "k_s", "t_ppr_alpha", "t_ppr_beta", "tcs_decay")
+        if not math.isclose(result.get("tcs_beta", -1), job["t_ppr_beta"], abs_tol=1e-7):
+            raise ValueError("TCS and T-PPR do not share the planned beta")
+    if job["method"] == "Ours" and job.get("edge_strategy", single.DEFAULT_EDGE_STRATEGY) != (
+            result.get("edge_strategy", single.DEFAULT_EDGE_STRATEGY)):
+        raise ValueError("result differs from the planned edge strategy")
     if (any(job[k] != result.get(k) for k in fields)
             or result.get("metrics_protocol") != single.METRICS_PROTOCOL
             or result.get("snapshot_update_scope") != SNAPSHOT_UPDATE_SCOPE
@@ -150,6 +160,8 @@ def export_progress(output, jobs):
         result = job.get("result", {})
         memory = result.get("gpu_memory", {})
         key = {k: job[k] for k in ("dataset", "method", "status")}
+        key["edge_strategy"] = (job.get("edge_strategy", single.DEFAULT_EDGE_STRATEGY)
+                                if job["method"] == "Ours" else None)
         row = {k: job.get(k) for k in (
             "phase", "training_status", "offline_training_s", "checkpoint", "calibration",
             "threshold", "lambda", "planned_queries", "planned_snapshot_updates",

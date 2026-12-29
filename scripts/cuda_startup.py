@@ -198,18 +198,28 @@ def initialize_worker(device, *, timeout_seconds=None, queued=False, restart=Fal
     return time.monotonic() - started
 
 
-def training_command(command, device="cuda:0"):
+def training_command(command, device="cuda:0", *, queued=False):
     """Run a Python training module or script behind the same startup barrier."""
     if not _uses_cuda(device):
         return command
     python, *args = map(str, command)
     if args[0] == "-u":
         args.pop(0)
-    return [python, "-u", str(Path(__file__).resolve()), "train", device, *args]
+    action = "train-queued" if queued else "train"
+    return [python, "-u", str(Path(__file__).resolve()), action, device, *args]
 
 
-def _train(device, args):
-    initialize_worker(device, restart=True)
+def _train(device, args, *, queued=False):
+    if queued:
+        initialize_worker(device, queued=True)
+        import torch
+        expected = os.environ["CUDA_VISIBLE_DEVICES"].removeprefix("GPU-")
+        if (torch.cuda.device_count() != 1 or
+                str(torch.cuda.get_device_properties(0).uuid).removeprefix("GPU-") != expected):
+            raise RuntimeError("queued training GPU UUID mismatch")
+        print(f"CUDA ready pid={os.getpid()} gpu={expected}", flush=True)
+    else:
+        initialize_worker(device, restart=True)
     if args[0] == "-m":
         sys.path[0] = os.getcwd()
         sys.argv = args[1:]
@@ -248,8 +258,8 @@ if __name__ == "__main__":
     action, value, *args = sys.argv[1:]
     if action == "hold":
         _hold(value)
-    elif action == "train":
-        _train(value, args)
+    elif action in ("train", "train-queued"):
+        _train(value, args, queued=action == "train-queued")
     elif action == "preflight":
         _preflight(value)
     else:

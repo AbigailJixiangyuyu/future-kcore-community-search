@@ -19,6 +19,8 @@ def plan_jobs(source):
     for job in jobs:
         row = missing[job["dataset"], job["method"]]
         original = json.loads(Path(row["summary"]).read_text())
+        if job["method"] == "Ours":
+            job["edge_strategy"] = original.get("edge_strategy", single.DEFAULT_EDGE_STRATEGY)
         if (original["status"] != "complete" or original["gpu_memory"]["peak_gpu_memory_mib"] is not None
                 or original["query_set_sha256"] != job["planned_query_set_sha256"]
                 or row["checkpoint"] != job["checkpoint"] or any(row[field] for field in excel.PHASES)):

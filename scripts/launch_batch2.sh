@@ -8,9 +8,10 @@ export PYTHONDONTWRITEBYTECODE=1 NUMBA_CACHE_DIR="$PWD/outputs/verification/numb
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1
 mkdir -p "$NUMBA_CACHE_DIR"
 extra=()
-if [[ $# == 0 ]]; then
+if [[ $# == 0 || ( $# == 2 && $1 == --edge-strategy && $2 =~ ^(legacy|paper)$ ) ]]; then
     run=$(mktemp -d "$PWD/outputs/batch2_$(date +%Y%m%d_%H%M%S)_XXXX")
     mode=--output-dir
+    extra=("$@")
 elif [[ $# == 2 && $1 == --stack-supplement-from && -s $2/summary.json ]]; then
     run=$(mktemp -d "$PWD/outputs/batch2_stack_$(date -u +%Y%m%d_%H%M%S)_XXXX")
     mode=--output-dir
@@ -23,7 +24,7 @@ elif [[ $# == 2 && $1 == --resume && -s $2/summary.json ]]; then
     run=$(realpath "$2")
     mode=--resume
 else
-    echo "Usage: $0 [--resume RUN_DIRECTORY | --stack-supplement-from ORIGINAL_BATCH_DIRECTORY | --memory-supplement-from MERGED_DIR]" >&2
+    echo "Usage: $0 [--edge-strategy legacy|paper | --resume RUN_DIRECTORY | --stack-supplement-from ORIGINAL_BATCH_DIRECTORY | --memory-supplement-from MERGED_DIR]" >&2
     exit 2
 fi
 nohup setsid "$PWD/.venv/bin/python" -B -u -m scripts.run_batch2 "$mode" "$run" "${extra[@]}" \

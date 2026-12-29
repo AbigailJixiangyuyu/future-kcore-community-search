@@ -14,6 +14,8 @@ from community.ours import (
     _build_predictor,
     prepare_timed_context,
 )
+from methods.edge_generation import DEFAULT_EDGE_STRATEGY, EDGE_STRATEGIES
+from scripts.cuda_startup import initialize_worker
 
 
 def predict_community(predictor, q, k, t):
@@ -29,7 +31,7 @@ def predict_community(predictor, q, k, t):
         prediction = predictor.predict(q, k, t, context=context)
         selected = prediction.community
     selected_at = time.perf_counter()
-    result = predictor.generate_edges(t, selected, k, context=context)
+    result = predictor.generate_edges(t, selected, k, context=context, q=q)
     finished = time.perf_counter()
     query_s = finished - started
     payload = {
@@ -55,9 +57,9 @@ def predict_community(predictor, q, k, t):
         "history": "all_snapshots_through_t",
         "candidate_selection": "q_rooted_predicted_coreness_threshold_bfs",
         "edge_candidates": "cached_tppr_vertices_within_bfs_set",
-        "deficit_policy": "immediate_effective_core_two_hop_product_sum_to_k",
-        "second_order_scoring": "recordwise_tppr_through_min_arrival_plus_one_and_t",
-        "node_processing_order": "affected_visited_first_then_effective_core_desc_id_asc",
+        "edge_strategy": predictor.edge_strategy,
+        "bfs_candidate_count": result.candidate_count,
+        **EDGE_STRATEGIES[predictor.edge_strategy].DETAILS,
         "branch_processing": "immediate_per_node",
         "effective_coreness": result.effective_coreness,
         "node_update_count": result.node_update_count,
@@ -67,7 +69,6 @@ def predict_community(predictor, q, k, t):
             {"node": node, "old_core": old, "new_core": new}
             for node, old, new in result.core_updates
         ],
-        "postprocessing": "none",
         "community": list(result.nodes),
         "community_size": len(result.nodes),
         "edges": [list(edge) for edge in result.edges],
@@ -93,12 +94,14 @@ def main(argv=None):
         help="explicit current-architecture coreness checkpoint",
     )
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--edge-strategy", choices=EDGE_STRATEGIES, default=DEFAULT_EDGE_STRATEGY)
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--output", help="optional JSON output (must not exist)")
     args = parser.parse_args(argv)
     if args.output and Path(args.output).exists():
         parser.error("--output already exists; choose a new result path")
     wall_start = time.perf_counter()
+    initialize_worker(args.device, restart=__name__ == "__main__")
     predictor, _ = _build_predictor(args)
     load_s = time.perf_counter() - wall_start
     payload = predict_community(predictor, args.q, args.k, args.t)

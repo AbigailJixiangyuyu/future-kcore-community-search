@@ -3,6 +3,7 @@
 
 import argparse
 
+from methods import DEFAULT_BETA
 from methods.h_index_representation import DEFAULT_STRUCTURE_ORDER, MAX_STRUCTURE_ORDER
 from training.ours_training import train
 
@@ -28,7 +29,8 @@ def build_parser():
     parser.add_argument("--validation-only", action="store_true",
                         help="do not prepare or score the test split during training")
     parser.add_argument("--t-ppr-alpha", type=float, default=0.3)
-    parser.add_argument("--t-ppr-beta", type=float, default=0.5)
+    parser.add_argument("--t-ppr-beta", type=float, default=DEFAULT_BETA,
+                        help="shared snapshot decay for TCS and T-PPR (default: %(default)s)")
     parser.add_argument("--min-probability", type=float, default=1e-8)
     parser.add_argument("--time-dim", type=int, default=16)
     parser.add_argument("--structure-hidden", type=int, default=64)

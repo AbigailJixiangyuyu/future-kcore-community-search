@@ -15,6 +15,7 @@ from datasets.baseline_eval import (
 from datasets.community_eval_builder import set_metrics
 from datasets.dataset_builder import load_time_slice_manifest
 from methods.baseline_names import AUTHOR_MODELS
+from methods.edge_generation import DEFAULT_EDGE_STRATEGY
 
 
 KS = (3, 4, 5, 6, 7)
@@ -72,8 +73,8 @@ class OursQueries:
         self.prepare_time(t)
         context = self.context
         prediction = self.predictor.predict(q, k, t, context=context)
-        generated = self.predictor.generate_edges(t, prediction.community, k, context=context)
-        return CommunityResult.from_edges(prediction.community, generated.edges)
+        generated = self.predictor.generate_edges(t, prediction.community, k, context=context, q=q)
+        return CommunityResult.from_edges(generated.nodes, generated.edges)
 
 
 def load_link_predictor(spec, *, device):
@@ -114,6 +115,8 @@ def build_predictor(spec, *, device, threshold=0.5, batch_size=None):
         from community.ours import _build_predictor
         predictor, _ = _build_predictor(SimpleNamespace(
             slices_dir=slices, checkpoint=checkpoint, device=device, batch_size=batch_size,
+            edge_strategy=spec.get("edge_strategy", DEFAULT_EDGE_STRATEGY),
+            t_ppr_alpha=spec.get("t_ppr_alpha"), t_ppr_beta=spec.get("t_ppr_beta"),
         ))
         return OursQueries(predictor)
     if method == "EAGLE":

@@ -16,7 +16,7 @@ from datasets.dataset_builder import load_slice_edges, load_time_slice_manifest
 from datasets.baseline_split import CURRENT_SPLIT, training_boundaries
 
 
-def prepare_run(name, slices_dir, eagle_root, output_root, epochs):
+def prepare_run(name, slices_dir, eagle_root, output_root, epochs, patience=5):
     manifest = load_time_slice_manifest(slices_dir)
     train_end_t, fit_end_t = training_boundaries(len(manifest["slices"]))
     output_root.mkdir(parents=True, exist_ok=True)
@@ -66,7 +66,7 @@ def prepare_run(name, slices_dir, eagle_root, output_root, epochs):
         "--split-times", str(val_time), str(test_time),
         "--gpu", "0", "--topk", "15", "--topk_sample_flag", "last",
         "--hidden_dims", "100", "--num_layers", "1", "--batch_size", "200",
-        "--num_epochs", str(epochs), "--patience", "5",
+        "--num_epochs", str(epochs), "--patience", str(patience),
         "--lr", "0.001", "--weight_decay", "5e-5", "--seed", "2024",
         "--train_only",
     ]
@@ -89,3 +89,20 @@ def prepare_run(name, slices_dir, eagle_root, output_root, epochs):
     )
     (run / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
     return run, metadata
+
+
+if __name__ == "__main__":
+    # The queued wrapper has already initialized and checked the selected GPU.
+    import os
+    import runpy
+    from training.baselines.stopping import PATIENCE
+
+    dataset, slices, parent = sys.argv[1:]
+    root = Path(__file__).resolve().parents[2]
+    run, metadata = prepare_run(dataset, Path(slices), root / "third_party/EAGLE",
+                                Path(parent), 50, patience=PATIENCE)
+    os.chdir(run)
+    sys.argv = metadata["command"][2:]
+    sys.path.insert(0, str(Path(sys.argv[0]).parent))
+    print("EAGLE training", sys.argv, flush=True)
+    runpy.run_path(sys.argv[0], run_name="__main__")

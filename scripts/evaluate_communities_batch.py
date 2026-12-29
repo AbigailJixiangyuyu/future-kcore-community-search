@@ -22,6 +22,7 @@ from scripts import candidate_edge_f1, evaluate_communities as evaluator
 from scripts import full_graph_edge_f1
 from scripts.cuda_startup import keep_driver
 from scripts.evaluation_timeout import EVALUATION_TIMEOUT_SECONDS, wait_for_evaluation
+from methods.edge_generation import DEFAULT_EDGE_STRATEGY, EDGE_STRATEGIES
 
 TERMINAL_RESULTS = ("complete", "no_samples", "timed_out")
 
@@ -32,6 +33,8 @@ def build_parser():
                         default=list(evaluator.FORMAL_DATASETS))
     parser.add_argument("--methods", nargs="+",
                         choices=evaluator.METHODS)
+    parser.add_argument("--edge-strategy", choices=EDGE_STRATEGIES,
+                        help="Ours edge generator (default: legacy, inherited on resume)")
     parser.add_argument("--output-dir", type=Path, help="new/empty batch result directory")
     parser.add_argument("--dry-run", action="store_true",
                         help="print checkpoint plan without running queries or creating output")
@@ -107,6 +110,11 @@ def plan_jobs(args):
                 if state["evaluation_options"].get(name) != getattr(args, name):
                     raise ValueError("resume must preserve evaluation option: " + name)
         previous = {(job["dataset"], job["method"]): job for job in state["jobs"]}
+        if "Ours" in selected_methods(args) and any(method == "Ours" for _, method in previous):
+            saved = state["evaluation_options"].get("edge_strategy", DEFAULT_EDGE_STRATEGY)
+            if args.edge_strategy is not None and args.edge_strategy != saved:
+                raise ValueError("resume must preserve evaluation option: edge_strategy")
+            args.edge_strategy = saved
     jobs = []
     for dataset in args.datasets:
         for method in selected_methods(args):
@@ -123,6 +131,9 @@ def plan_jobs(args):
                 if (result.get("status") != old["status"] or result.get("dataset") != dataset
                         or result.get("method") != method):
                     raise ValueError("inconsistent previous evaluation summary: " + old["summary"])
+                if method == "Ours" and result.get("edge_strategy", DEFAULT_EDGE_STRATEGY) != (
+                        args.edge_strategy or DEFAULT_EDGE_STRATEGY):
+                    raise ValueError("previous evaluation used a different edge strategy")
                 same_reference = reference is None or (
                     result.get("checkpoint") == reference["checkpoint"]
                     and result.get("community_reference") == reference.get("community_reference")
@@ -138,6 +149,8 @@ def plan_jobs(args):
                 jobs.append(dict(reference))
                 continue
             spec = evaluator.resolve_spec(dataset, method)
+            if method == "Ours":
+                spec["edge_strategy"] = args.edge_strategy or DEFAULT_EDGE_STRATEGY
             job = {**spec, "status": "queued" if spec["checkpoint"] else "skipped_missing_model"}
             if args.full_graph_edge_f1:
                 job["metrics_protocol"] = protocol
@@ -158,6 +171,8 @@ def _state(args, jobs):
         "timeout_seconds",
     )}
     options["threshold"] = args.threshold
+    if "Ours" in selected_methods(args):
+        options["edge_strategy"] = args.edge_strategy or DEFAULT_EDGE_STRATEGY
     if args.candidate_edge_f1_from:
         options = {
             "candidate_edge_f1_from": str(args.candidate_edge_f1_from.resolve()),
@@ -208,6 +223,9 @@ def evaluation_command(args, job, output):
     else:
         if job.get("checkpoint"):
             command.extend(["--checkpoint", job["checkpoint"]])
+        if job["method"] == "Ours":
+            strategy = job.get("edge_strategy") or args.edge_strategy or DEFAULT_EDGE_STRATEGY
+            command.extend(["--edge-strategy", strategy])
         if args.full_graph_edge_f1:
             command.append("--full-graph-edge-f1")
         names = ("device", "threads", "seed", "batch_size", "split", "start_t", "max_samples",
@@ -231,6 +249,9 @@ def _result(job, summary_path, *, exceeded, timeout_seconds, wall_s, args=None):
         result = json.loads(summary_path.read_text())
         if result.get("dataset") != job["dataset"] or result.get("method") != job["method"]:
             raise ValueError("evaluation summary dataset/method mismatch")
+        if job["method"] == "Ours" and result.get("edge_strategy", DEFAULT_EDGE_STRATEGY) != (
+                job.get("edge_strategy", DEFAULT_EDGE_STRATEGY)):
+            raise ValueError("evaluation summary edge strategy mismatch")
         if job.get("community_reference") and (
             result.get("metrics_protocol") != candidate_edge_f1.PROTOCOL
             or result.get("community_reference") != job["community_reference"]
@@ -259,6 +280,8 @@ def _result(job, summary_path, *, exceeded, timeout_seconds, wall_s, args=None):
                   "overall": {"status": "no_samples", "samples": 0},
                   "per_k": {str(k): {"status": "no_samples", "samples": 0} for k in range(3, 8)}}
         result.update(evaluator.training_time_metrics(job))
+        if job["method"] == "Ours":
+            result["edge_strategy"] = job.get("edge_strategy", DEFAULT_EDGE_STRATEGY)
     else:
         raise FileNotFoundError("evaluator did not write summary: " + str(summary_path))
     if exceeded and result.get("status") not in TERMINAL_RESULTS:
@@ -371,6 +394,8 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     methods = selected_methods(args)
+    if args.edge_strategy is not None and "Ours" not in methods:
+        parser.error("--edge-strategy requires Ours")
     if len(set(args.datasets)) != len(args.datasets) or len(set(methods)) != len(methods):
         parser.error("dataset and method selections must not contain duplicates")
     if args.candidate_edge_f1_from and "Ours" in methods:

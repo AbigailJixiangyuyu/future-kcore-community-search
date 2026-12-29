@@ -79,6 +79,7 @@ def train(args):
         "hmax": hmax,
         "t_ppr_alpha": args.t_ppr_alpha,
         "t_ppr_beta": args.t_ppr_beta,
+        "tcs_decay": "t_ppr_beta",
         "t_ppr_decay_clock": "snapshot_index",
         "min_probability": args.min_probability,
         "core_lookback": args.core_lookback,
@@ -234,6 +235,7 @@ def train(args):
             {
                 "objective": checkpoint["objective"],
                 "model_config": checkpoint["model_config"],
+                "feature_config": feature_config,
                 "split_config": checkpoint["split_config"],
                 "training_config": checkpoint["training_config"],
                 **checkpoint["metrics"],

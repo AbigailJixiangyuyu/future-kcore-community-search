@@ -17,6 +17,7 @@ from numba import get_num_threads, get_thread_id, njit, prange
 from scipy.sparse import csr_matrix
 
 from datasets.snapshot_topology import snapshot_csr
+from methods import DEFAULT_BETA
 
 
 _MAX_WORKER_HASH_CAPACITY = 1 << 16
@@ -581,7 +582,7 @@ class TemporalPPRStreamingIndex:
 class TemporalPPR:
     """Build incremental Top-L T-PPR indexes for ordered snapshots."""
 
-    def __init__(self, snapshots, alpha=0.3, beta=0.5):
+    def __init__(self, snapshots, alpha=0.3, beta=DEFAULT_BETA):
         if not isinstance(snapshots, Sequence):
             raise TypeError("snapshots must be an ordered sequence")
         if not snapshots:

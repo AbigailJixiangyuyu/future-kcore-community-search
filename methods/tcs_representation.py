@@ -4,6 +4,8 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 
+from methods import DEFAULT_BETA
+
 
 class TCSStreamingIndex:
     """Maintain every observed node's TCS state as snapshots arrive.
@@ -16,7 +18,7 @@ class TCSStreamingIndex:
     _INITIAL_CAPACITY = 1024
     _MAX_DENSE_NODE_ID = 10_000_000
 
-    def __init__(self, snapshots, kmax, alpha=0.7):
+    def __init__(self, snapshots, kmax, beta=DEFAULT_BETA):
         if not isinstance(snapshots, Sequence):
             raise TypeError("snapshots must be an ordered sequence")
         if not snapshots:
@@ -25,12 +27,12 @@ class TCSStreamingIndex:
             raise TypeError("kmax must be an integer")
         if kmax < 0:
             raise ValueError("kmax must be non-negative")
-        if not 0.0 < alpha < 1.0:
-            raise ValueError("alpha must be between 0 and 1")
+        if not 0.0 < beta < 1.0:
+            raise ValueError("beta must be between 0 and 1")
 
         self.snapshots = snapshots
         self.kmax = kmax
-        self.alpha = np.float32(alpha)
+        self.beta = np.float32(beta)
         self.current_time = -1
         self.weight_sum = np.float32(0.0)
         self._ks = np.arange(1, kmax + 1, dtype=np.float32)
@@ -65,10 +67,10 @@ class TCSStreamingIndex:
     def _apply_absent_steps(self, penalties, steps):
         if steps <= 0 or self.kmax == 0:
             return penalties
-        decay = np.power(self.alpha, np.float32(steps))
+        decay = np.power(self.beta, np.float32(steps))
         return (
             decay * penalties
-            + (1.0 - decay) / (1.0 - self.alpha)
+            + (1.0 - decay) / (1.0 - self.beta)
         )
 
     def _advance_node(self, node, coreness, time, previous_weight_sum):
@@ -87,7 +89,7 @@ class TCSStreamingIndex:
                 (self._ks - float(coreness))
                 / np.maximum(self._ks, float(coreness))
             )
-            penalties = self.alpha * penalties + current_penalty
+            penalties = self.beta * penalties + current_penalty
 
         self._sparse_states[node] = (penalties, time)
 
@@ -112,11 +114,11 @@ class TCSStreamingIndex:
             observed_penalties = self._penalties[observed_nodes]
             absent_steps = time - last_times[observed] - 1
             decay = np.power(
-                self.alpha, absent_steps.astype(np.float32)
+                self.beta, absent_steps.astype(np.float32)
             )[:, None]
             penalties[observed] = (
                 decay * observed_penalties
-                + (1.0 - decay) / (1.0 - self.alpha)
+                + (1.0 - decay) / (1.0 - self.beta)
             )
 
         if self.kmax:
@@ -125,7 +127,7 @@ class TCSStreamingIndex:
                 (self._ks[None, :] - coreness)
                 / np.maximum(self._ks[None, :], coreness)
             )
-            penalties = self.alpha * penalties + current_penalties
+            penalties = self.beta * penalties + current_penalties
 
         self._penalties[nodes] = penalties
         self._last_times[nodes] = time
@@ -152,7 +154,7 @@ class TCSStreamingIndex:
                 )
 
             previous_weight_sum = self.weight_sum
-            self.weight_sum = self.alpha * self.weight_sum + np.float32(1.0)
+            self.weight_sum = self.beta * self.weight_sum + np.float32(1.0)
 
             nodes = np.fromiter(core_dict.keys(), dtype=np.int64)
             coreness = np.fromiter(core_dict.values(), dtype=np.int64)
@@ -233,11 +235,11 @@ class TCSStreamingIndex:
                 stale = steps > 0
                 if np.any(stale):
                     decay = np.power(
-                        self.alpha, steps[stale].astype(np.float32)
+                        self.beta, steps[stale].astype(np.float32)
                     )[:, None]
                     penalties[stale] = (
                         decay * penalties[stale]
-                        + (1.0 - decay) / (1.0 - self.alpha)
+                        + (1.0 - decay) / (1.0 - self.beta)
                     )
                     self._penalties[observed_nodes[stale]] = penalties[stale]
                     self._last_times[observed_nodes[stale]] = self.current_time
@@ -253,7 +255,7 @@ class TCSStreamingIndex:
         return representations
 
 
-def tcs_representation(snapshots, u, t, kmax, alpha=0.7):
+def tcs_representation(snapshots, u, t, kmax, beta=DEFAULT_BETA):
     """Return ``T_t(u) = [TCS_t(1, u), ..., TCS_t(kmax, u)]``.
 
     Only snapshots ``G_0`` through ``G_t`` are used. ``kmax`` must be the fixed
@@ -265,7 +267,7 @@ def tcs_representation(snapshots, u, t, kmax, alpha=0.7):
         u: Node identifier.
         t: Index of the latest observable snapshot.
         kmax: Fixed maximum k determined during dataset preprocessing.
-        alpha: Exponential decay applied to older snapshots.
+        beta: Exponential decay applied to older snapshots.
 
     Returns:
         A float32 NumPy vector whose element at index ``k - 1`` is
@@ -277,8 +279,8 @@ def tcs_representation(snapshots, u, t, kmax, alpha=0.7):
         raise TypeError("t must be an integer snapshot index")
     if t < 0 or t >= len(snapshots):
         raise IndexError(f"t must be in [0, {len(snapshots) - 1}]")
-    if not 0.0 < alpha < 1.0:
-        raise ValueError("alpha must be between 0 and 1")
+    if not 0.0 < beta < 1.0:
+        raise ValueError("beta must be between 0 and 1")
 
     history = snapshots[:t + 1]
     for index, snapshot in enumerate(history):
@@ -298,14 +300,14 @@ def tcs_representation(snapshots, u, t, kmax, alpha=0.7):
     ks = np.arange(1, kmax + 1, dtype=np.float32)
     cumulative_penalty = np.zeros(kmax, dtype=np.float32)
     weight_sum = np.float32(0.0)
-    alpha = np.float32(alpha)
+    beta = np.float32(beta)
 
     for snapshot in history:
         coreness = float(snapshot["core_dict"].get(u, 0))
         denominators = np.maximum(ks, coreness)
         penalty = (ks - coreness) / denominators
-        cumulative_penalty *= alpha
+        cumulative_penalty *= beta
         cumulative_penalty += penalty
-        weight_sum = alpha * weight_sum + np.float32(1.0)
+        weight_sum = beta * weight_sum + np.float32(1.0)
 
     return 1.0 - cumulative_penalty / weight_sum

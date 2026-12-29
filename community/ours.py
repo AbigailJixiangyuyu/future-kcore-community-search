@@ -30,7 +30,9 @@ from methods.ours import (
     validate_feature_config,
 )
 from methods.t_ppr import TemporalPPR
-from methods.coreness_edge_generation import generate_predicted_edges
+from methods.edge_generation import (
+    DEFAULT_EDGE_STRATEGY, EDGE_STRATEGIES, generate_edges as build_edges,
+)
 from methods.tcs_representation import TCSStreamingIndex
 
 
@@ -38,7 +40,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SLICES = ROOT / "data/mooc/time_slices/step_43200_window_86400"
 DEFAULT_BATCH_SIZE = 512
 EVALUATION_KS = (3, 4, 5, 6, 7)
-STATE_CACHE_VERSION = 3
+STATE_CACHE_VERSION = 4
 TIMING_SCHEMA = {
     "cross_query_cache": True,
     "cross_query_coreness_cache": True,
@@ -91,9 +93,14 @@ class HybridCommunityPredictor:
     """Run threshold-driven community BFS backed by a coreness model."""
 
     def __init__(self, snapshots, model, checkpoint, hmax, batch_size=512,
-                 device=None, state_cache_dir=None, state_cache_identity=None):
+                 device=None, state_cache_dir=None, state_cache_identity=None,
+                 edge_strategy=DEFAULT_EDGE_STRATEGY):
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
+        if edge_strategy not in EDGE_STRATEGIES:
+            raise ValueError(f"unknown edge strategy: {edge_strategy}")
+        self.edge_strategy = edge_strategy
+        self._retain_tppr_history = EDGE_STRATEGIES[edge_strategy].RETAIN_HISTORY
         self.snapshots = snapshots
         self.model = model
         self.checkpoint = checkpoint
@@ -117,10 +124,10 @@ class HybridCommunityPredictor:
             # Community inference keeps exactly the Top-L state it consumes.
             internal_top_k=self.feature_config["top_l"],
             min_score=self.feature_config["min_probability"],
-            retain_history=True,
+            retain_history=self._retain_tppr_history,
         )
         self.tcs_index = TCSStreamingIndex(
-            snapshots, kmax=self.model.kmax
+            snapshots, kmax=self.model.kmax, beta=self.t_ppr.beta
         )
         self._core_history = CoreHistoryRing(
             self.t_ppr.node_ids, self.model.kmax, self.model.core_lookback,
@@ -161,13 +168,15 @@ class HybridCommunityPredictor:
 
     def _state_cache_metadata(self, t):
         return {
+            # Keep the original v4 format and filename for historical runs.
+            **({} if self._retain_tppr_history else {"retain_tppr_history": False}),
             "version": STATE_CACHE_VERSION,
             "numeric_dtype": "float32",
             "identity": self.state_cache_identity,
             "time": int(t),
             "snapshot_count": len(self.snapshots),
             "kmax": int(self.model.kmax),
-            "tcs_alpha": float(self.tcs_index.alpha),
+            "tcs_beta": float(self.tcs_index.beta),
             "top_l": int(self.t_ppr_index.top_l),
             "internal_top_k": int(self.t_ppr_index.internal_top_k),
             "t_ppr_alpha": float(self.t_ppr.alpha),
@@ -188,7 +197,8 @@ class HybridCommunityPredictor:
     def _default_state_cache_path(self, t):
         if self.state_cache_dir is None:
             raise RuntimeError("state caching is disabled")
-        return self.state_cache_dir / f"hybrid_state_t{t:06d}_v{STATE_CACHE_VERSION}.npz"
+        suffix = "" if self._retain_tppr_history else "_current"
+        return self.state_cache_dir / f"hybrid_state_t{t:06d}_v{STATE_CACHE_VERSION}{suffix}.npz"
 
     @staticmethod
     def _adjacency_arrays(adjacency):
@@ -213,7 +223,7 @@ class HybridCommunityPredictor:
         return nodes, offsets, neighbors
 
     def save_state_cache(self, t=None, output_path=None):
-        """Persist the streaming state and its archived Top-L rows."""
+        """Persist streaming state, including archived Top-L rows when needed."""
         if t is None:
             t = self._current_time
         if t != self._current_time or t < 0:
@@ -281,7 +291,7 @@ class HybridCommunityPredictor:
                     tcs_sparse_nodes=sparse_nodes,
                     tcs_sparse_penalties=sparse_penalties,
                     tcs_sparse_times=sparse_times,
-                    **self.t_ppr_index.history_cache_arrays(),
+                    **(self.t_ppr_index.history_cache_arrays() if self._retain_tppr_history else {}),
                 )
             temporary_path.replace(output_path)
         except BaseException:
@@ -304,7 +314,8 @@ class HybridCommunityPredictor:
             if not self._cache_metadata_matches(metadata, cache_time):
                 raise ValueError("Hybrid state cache is incompatible")
 
-            self.t_ppr_index.restore_history_cache(cached, cache_time)
+            if self._retain_tppr_history:
+                self.t_ppr_index.restore_history_cache(cached, cache_time)
             adjacency_nodes = cached["adjacency_nodes"]
             adjacency_offsets = cached["adjacency_offsets"]
             adjacency_neighbors = cached["adjacency_neighbors"]
@@ -466,8 +477,8 @@ class HybridCommunityPredictor:
         )
         return self._context
 
-    def generate_edges(self, t, nodes, k, context=None):
-        """Generate edges only within the explicitly selected BFS node set."""
+    def generate_edges(self, t, nodes, k, context=None, *, q=None):
+        """Generate a community inside the BFS set. Pass q for the paper strategy."""
         context = context or self.prepare_time(t)
         if context.time != t or context is not self._context:
             raise ValueError("context is stale or does not match the query time")
@@ -489,12 +500,10 @@ class HybridCommunityPredictor:
                 return context.edge_neighbor_scores[node]
             return self.t_ppr_index.top_neighbor_scores([node], time=time)[node]
 
-        return generate_predicted_edges(
-            selected,
-            context.coreness_cache,
-            self.t_ppr_index.top_neighbors,
-            k,
+        return build_edges(
+            selected, context.coreness_cache, k, q=q, strategy=self.edge_strategy,
             scores_for_node=context.edge_neighbor_scores.__getitem__,
+            influences_for_node=self.t_ppr_index.top_neighbors,
             query_time=t,
             historical_scores=historical_scores,
         )
@@ -582,6 +591,11 @@ def _build_predictor(args):
     model, checkpoint = load_hybrid_coreness_model(
         checkpoint_path, device=device
     )
+    # Sensitivity runs override features in memory only, keeping weights fixed.
+    overrides = {key: getattr(args, key) for key in ("t_ppr_alpha", "t_ppr_beta")
+                 if getattr(args, key, None) is not None}
+    if overrides:
+        checkpoint = {**checkpoint, "feature_config": {**checkpoint["feature_config"], **overrides}}
     if model.kmax != kmax:
         raise ValueError(
             "checkpoint kmax {} does not match snapshot kmax {}".format(
@@ -597,6 +611,7 @@ def _build_predictor(args):
         device=device,
         state_cache_dir=slices_dir / "model_cache" / "hybrid_state",
         state_cache_identity=_state_cache_identity(slices_dir),
+        edge_strategy=getattr(args, "edge_strategy", DEFAULT_EDGE_STRATEGY),
     )
     return predictor, total_nodes
 
@@ -653,6 +668,7 @@ def _build_state_cache(args):
     )
     payload = {
         "time": cache_time,
+        "edge_strategy": predictor.edge_strategy,
         "path": str(output_path.resolve()),
         "size_bytes": output_path.stat().st_size,
         "state_update_s": state_update_s,
@@ -689,6 +705,7 @@ def main():
 
     cache_parser = subparsers.add_parser("build-state-cache")
     _add_common_arguments(cache_parser)
+    cache_parser.add_argument("--edge-strategy", choices=EDGE_STRATEGIES, default=DEFAULT_EDGE_STRATEGY)
     cache_parser.add_argument("--time", type=int, default=None)
     cache_parser.add_argument("--output", default=None)
     cache_parser.add_argument(

@@ -46,6 +46,7 @@ def plan_job(source, args):
     if updates[-1]["t"] not in (args.start_t - 1, args.start_t):
         raise ValueError("unexpected snapshot update boundary")
     spec = single.resolve_spec("Stack", "Ours", checkpoint=old["checkpoint"])
+    spec["edge_strategy"] = old.get("edge_strategy", single.DEFAULT_EDGE_STRATEGY)
     if (file_hash(spec["checkpoint"]) != old["checkpoint_sha256"]
             or spec["slices_dir"] != old["slices_dir"]
             or BATCH_SIZES["Ours"] != old["inference_batch_size"]):
@@ -75,6 +76,8 @@ def merge(output, state):
     jobs, old, plan = _source(Path(state["stack_source"]))
     new, = state["jobs"]
     if (new["checkpoint_sha256"] != old["checkpoint_sha256"] or new["checkpoint"] != old["checkpoint"]
+            or new.get("edge_strategy", single.DEFAULT_EDGE_STRATEGY)
+            != old.get("edge_strategy", single.DEFAULT_EDGE_STRATEGY)
             or new["inference_batch_size"] != old["inference_batch_size"] or new["split"] != old["split"]):
         raise ValueError("supplement inputs differ from the original")
     prefix, first_updates = _read(old, "timed_out")
@@ -118,6 +121,7 @@ def merge(output, state):
     combined = {k: old[k] for k in ("dataset", "method", "phase", "training_status", "offline_training_s",
                                     "checkpoint", "planned_queries", "planned_snapshot_updates")}
     combined.update(status="complete_supplemented", result=result, summary=str(path),
+                    edge_strategy=old.get("edge_strategy", single.DEFAULT_EDGE_STRATEGY),
                     attempts=old["attempts"] + new["attempts"], wall_s=result["wall_s"],
                     started_at=old["started_at"], finished_at=new["finished_at"])
     reports.export_progress(merged, [combined if j is old else j for j in jobs])

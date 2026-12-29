@@ -8,6 +8,7 @@ import numpy as np
 from numba import njit
 
 from datasets.baseline_split import training_boundaries
+from methods import DEFAULT_BETA
 from methods.t_ppr import TemporalPPR
 from methods.h_index_representation import structure_distribution_table
 from methods.tcs_representation import TCSStreamingIndex
@@ -336,7 +337,7 @@ def prepare_feature_arrays_by_split(
     internal_top_k=80,
     order=4,
     t_ppr_alpha=0.3,
-    t_ppr_beta=0.5,
+    t_ppr_beta=DEFAULT_BETA,
     min_probability=1e-8,
     progress=None,
     structure_table_path=None,
@@ -373,7 +374,7 @@ def prepare_feature_arrays_by_split(
             queries_by_time[sample.time].add(sample.node)
         add_core_history_tokens(arrays, snapshots, kmax, lookback=core_lookback)
 
-    tcs_index = TCSStreamingIndex(snapshots, kmax=kmax)
+    tcs_index = TCSStreamingIndex(snapshots, kmax=kmax, beta=t_ppr_beta)
     for time in sorted(queries_by_time):
         tcs_index.advance_to(time)
         nodes = sorted(queries_by_time[time])

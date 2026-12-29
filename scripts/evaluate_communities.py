@@ -23,6 +23,7 @@ from scripts.baseline_training_batch import DATASETS, FORMAL_DATASETS
 from scripts.cuda_startup import initialize_worker
 from datasets.baseline_split import CURRENT_SPLIT
 from methods.baseline_names import FORMAL
+from methods.edge_generation import DEFAULT_EDGE_STRATEGY, EDGE_STRATEGIES
 from scripts.evaluation_resources import EvaluationResources, SAMPLE_INTERVAL_S, empty_report
 from scripts.evaluation_timeout import (
     EVALUATION_TIMEOUT_SECONDS, EvaluationInterrupted, EvaluationTimedOut, evaluation_deadline,
@@ -118,6 +119,12 @@ def _resolve_args_spec(args):
     options = {"allow_ours_variant": True} if variant else {}
     spec = (resolve_spec(args.dataset, args.method, checkpoint=checkpoint, **options)
             if checkpoint is not None else resolve_spec(args.dataset, args.method))
+    if args.method == "Ours":
+        spec["edge_strategy"] = getattr(args, "edge_strategy", None) or DEFAULT_EDGE_STRATEGY
+        spec["tcs_decay"] = "t_ppr_beta"
+        for key in ("t_ppr_alpha", "t_ppr_beta"):
+            if getattr(args, key, None) is not None:
+                spec[key] = getattr(args, key)
     if args.method not in FORMAL:
         if args.threshold is None:
             args.threshold = .5
@@ -148,11 +155,17 @@ def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", choices=tuple(DATASETS))
     parser.add_argument("method", choices=METHODS)
+    parser.add_argument("--edge-strategy", choices=EDGE_STRATEGIES,
+                        help="Ours edge generator (default: legacy)")
     parser.add_argument("--device", default="auto", help="auto selects cuda:0 when available")
     parser.add_argument("--queued-gpu-uuid", help="GPU assigned by a queue that handles CUDA retries")
     parser.add_argument("--output-dir", type=Path, help="new/empty result directory")
     parser.add_argument("--checkpoint", type=Path,
                         help="pin an existing checkpoint for this dataset and method")
+    parser.add_argument("--t-ppr-alpha", type=float,
+                        help="override Ours walk termination probability at inference")
+    parser.add_argument("--t-ppr-beta", type=float,
+                        help="override shared TCS and T-PPR decay at inference")
     parser.add_argument("--split", choices=("validation", "test"), default="test",
                         help="validation is for Ours configuration selection")
     parser.add_argument("--start-t", type=int, help="start within the selected split's input window")
@@ -318,6 +331,9 @@ def run_evaluation(args, *, spec=None):
         "timeout_seconds": args.timeout_seconds, "timeout_scope": "whole_evaluation_wall_time",
         "truncated": False,
     }
+    if args.method == "Ours":
+        summary["edge_strategy"] = ((spec or {}).get("edge_strategy")
+                                    or getattr(args, "edge_strategy", None) or DEFAULT_EDGE_STRATEGY)
     completed_queries = completed_updates = 0
     resources = None
 
@@ -335,6 +351,8 @@ def run_evaluation(args, *, spec=None):
             from community.evaluation import build_predictor, iter_query_records, synchronize
 
             spec = _resolve_args_spec(args) if spec is None else spec
+            if args.method == "Ours":
+                spec = {"edge_strategy": summary["edge_strategy"], **spec}
             summary.update(spec)
             summary.update(training_time_metrics({**summary, **spec}))
             if spec["checkpoint"] is None:
@@ -374,6 +392,11 @@ def run_evaluation(args, *, spec=None):
             load_started = time.perf_counter()
             predictor = build_predictor(spec, device=device, threshold=args.threshold,
                                         batch_size=args.batch_size)
+            if args.method == "Ours" and ("t_ppr_beta" in spec or "t_ppr_alpha" in spec):
+                model = predictor.predictor
+                summary.update(m=model.model.order - 1, k_s=model.t_ppr_index.top_l,
+                               t_ppr_alpha=float(model.t_ppr.alpha), t_ppr_beta=float(model.t_ppr.beta),
+                               tcs_beta=float(model.tcs_index.beta))
             synchronize(device)
             summary["load_s"] = time.perf_counter() - load_started
             summary["phase"] = "initializing_history"
@@ -449,6 +472,8 @@ def _startup_failure(args, reference, device, error):
             summary = full_graph_edge_f1.empty_summary(summary, pairs_per_class=args.pairs_per_class)
         else:
             summary.update(metrics_protocol=METRICS_PROTOCOL, snapshot_updates_only=args.snapshot_updates_only)
+            if args.method == "Ours":
+                summary["edge_strategy"] = args.edge_strategy or DEFAULT_EDGE_STRATEGY
     summary.update(status="timed_out" if timed_out else "failed", phase="cuda_initialization",
                    device=device, timeout_seconds=args.timeout_seconds, truncated=timed_out,
                    finished_at=datetime.now(timezone.utc).isoformat())
@@ -466,6 +491,8 @@ def _startup_failure(args, reference, device, error):
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.edge_strategy is not None and args.method != "Ours":
+        parser.error("--edge-strategy is only available for Ours")
     if args.queued_gpu_uuid is not None and (not args.queued_gpu_uuid or args.device != "cuda:0"):
         parser.error("queued workers require a GPU UUID and --device cuda:0")
     if args.threads < 1 or (args.batch_size is not None and args.batch_size < 1):
@@ -474,6 +501,9 @@ def main(argv=None):
         parser.error("max-samples must be positive")
     if args.split == "validation" and args.method != "Ours":
         parser.error("validation split is for Ours; fitted/calibrated baselines are evaluated on test")
+    for value in (args.t_ppr_alpha, args.t_ppr_beta):
+        if value is not None and (args.method != "Ours" or not 0 < value < 1):
+            parser.error("T-PPR overrides require Ours and values strictly between 0 and 1")
     if args.calibrate and (args.method not in FORMAL or args.candidate_edge_f1_from
                            or args.snapshot_updates_only):
         parser.error("calibration requires a formal baseline and a prediction evaluation")

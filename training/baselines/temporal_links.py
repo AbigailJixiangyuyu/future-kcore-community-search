@@ -13,6 +13,7 @@ from datasets.dataset_builder import build_snapshots
 from methods.temporal_links import SnapshotLinks, canonical_edges
 from datasets.dataset_names import FORMAL_WINDOWS
 from methods.baseline_names import AUTHOR_MODELS
+from training.baselines.stopping import Stopping
 
 
 def examples(edges, ids, rng):
@@ -90,14 +91,13 @@ def train(method, snapshots, output, *, device, epochs=50, batch_size=128, seed=
     link = SnapshotLinks(method, snapshots, device, dataset=dataset, train_nodes=train_nodes)
     optimizer = torch.optim.Adam(link.parameters().values(), lr=1e-4)
     output.mkdir(parents=True, exist_ok=False)
-    best, best_epoch = float("inf"), 0
+    stopper = Stopping.configured("loss", 5)
     for epoch in range(1, epochs + 1):
         loss = run_epoch(link, optimizer, train_end, fit_end, batch_size, seed, epoch)
         print(method, epoch, loss, flush=True)
         if not all(np.isfinite(value) for value in loss.values()):
             raise ValueError("non-finite loss")
-        if loss["val"] < best:
-            best, best_epoch = loss["val"], epoch
+        if stopper.update(loss["val"]):
             torch.save({
                 "method": method, "revision": link.adapter.revision,
                 "dataset": dataset, "config": getattr(link.adapter, "config", {}),
@@ -108,7 +108,7 @@ def train(method, snapshots, output, *, device, epochs=50, batch_size=128, seed=
                 "weights": {k: v.detach().cpu() for k, v in link.parameters().items()},
             }, output / "pending.pt")
             os.replace(output / "pending.pt", output / "best.pt")
-        elif epoch - best_epoch >= 5:
+        if stopper.finish_epoch():
             break
     return output / "best.pt"
 
